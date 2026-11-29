@@ -25,7 +25,7 @@ import com.example.data.model.*
         AppSettings::class,
         DailyClosingArchive::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -109,6 +109,14 @@ abstract class LapakDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transaction_items ADD COLUMN isPaidToVendor INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE transaction_items ADD COLUMN paymentBatchId TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE seller_payments ADD COLUMN paymentBatchId TEXT DEFAULT NULL")
+            }
+        }
+
         fun sanitizeUidForStorage(uid: String): String {
             val cleaned = uid.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(64)
             require(cleaned.isNotBlank()) { "UID akun wajib diisi untuk penyimpanan lokal terisolasi." }
@@ -138,7 +146,7 @@ abstract class LapakDatabase : RoomDatabase() {
                         LapakDatabase::class.java,
                         dbName
                     )
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                         .fallbackToDestructiveMigration()
                         .build()
                     userInstances[safeUid] = instance

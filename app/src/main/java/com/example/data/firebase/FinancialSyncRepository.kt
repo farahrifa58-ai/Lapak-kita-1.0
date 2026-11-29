@@ -59,6 +59,7 @@ data class CloudVendorCatalogRecord(
 )
 
 data class CloudTransactionItemRecord(
+    val productId: Long = 0L,
     val productName: String,
     val sellerName: String,
     val unit: String,
@@ -68,7 +69,9 @@ data class CloudTransactionItemRecord(
     val quantity: Int,
     val subtotal: Double,
     val totalSellerShare: Double,
-    val totalAdminProfit: Double
+    val totalAdminProfit: Double,
+    val isPaidToVendor: Boolean = false,
+    val paymentBatchId: String? = null
 )
 
 data class CloudTransactionRecord(
@@ -242,6 +245,8 @@ class FinancialSyncRepository(
                 "adminProfitPerUnit" to safeProfit,
                 "stock" to safeStock,
                 "currentStock" to safeStock,
+                "soldCount" to detail.soldCount.coerceAtLeast(0),
+                "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
                 "isActive" to p.isActive
             )
         }
@@ -340,6 +345,7 @@ class FinancialSyncRepository(
 
         val itemMaps = items.take(100).map { it ->
             mapOf(
+                "productId" to it.productId.coerceAtLeast(0L),
                 "productName" to it.productName.trim().ifEmpty { "Produk" }.take(100),
                 "sellerName" to it.sellerName.trim().ifEmpty { "Penyetor" }.take(100),
                 "unit" to it.unit.trim().ifEmpty { "pcs" }.take(20),
@@ -349,7 +355,9 @@ class FinancialSyncRepository(
                 "quantity" to it.quantity.coerceAtLeast(0),
                 "subtotal" to it.subtotal.coerceAtLeast(0.0),
                 "totalSellerShare" to it.totalSellerShare.coerceAtLeast(0.0),
-                "totalAdminProfit" to it.totalAdminProfit.coerceAtLeast(0.0)
+                "totalAdminProfit" to it.totalAdminProfit.coerceAtLeast(0.0),
+                "isPaidToVendor" to it.isPaidToVendor,
+                "paymentBatchId" to (it.paymentBatchId ?: "").trim().take(80)
             )
         }
 
@@ -975,7 +983,9 @@ class FinancialSyncRepository(
         val rawItems = doc.get("items") as? List<*> ?: emptyList<Any>()
         val items = rawItems.mapNotNull { entry ->
             val m = entry as? Map<*, *> ?: return@mapNotNull null
+            val rawBatchId = (m["paymentBatchId"] as? String)?.trim().orEmpty()
             CloudTransactionItemRecord(
+                productId = (m["productId"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
                 productName = (m["productName"] as? String)?.trim().orEmpty().ifEmpty { "Produk" },
                 sellerName = (m["sellerName"] as? String)?.trim().orEmpty().ifEmpty { "Penyetor" },
                 unit = (m["unit"] as? String)?.trim().orEmpty().ifEmpty { "pcs" },
@@ -985,7 +995,9 @@ class FinancialSyncRepository(
                 quantity = (m["quantity"] as? Number)?.toInt() ?: 0,
                 subtotal = (m["subtotal"] as? Number)?.toDouble() ?: 0.0,
                 totalSellerShare = (m["totalSellerShare"] as? Number)?.toDouble() ?: 0.0,
-                totalAdminProfit = (m["totalAdminProfit"] as? Number)?.toDouble() ?: 0.0
+                totalAdminProfit = (m["totalAdminProfit"] as? Number)?.toDouble() ?: 0.0,
+                isPaidToVendor = (m["isPaidToVendor"] as? Boolean) ?: false,
+                paymentBatchId = rawBatchId.ifBlank { null }
             )
         }
 

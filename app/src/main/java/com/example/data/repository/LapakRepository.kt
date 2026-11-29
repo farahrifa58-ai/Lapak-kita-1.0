@@ -25,7 +25,9 @@ data class ProductDetailItem(
     val product: Product,
     val seller: Seller,
     val currentStock: Int,
-    val activeLots: List<StockLot>
+    val activeLots: List<StockLot>,
+    val soldCount: Int = 0,
+    val todaySoldCount: Int = 0
 )
 
 data class SellerDetailItem(
@@ -550,22 +552,30 @@ class LapakRepository(private val dao: LapakDao) {
         val sellerLots = allLots.filter { it.sellerId == seller.id }
         val lotsByProd = sellerLots.groupBy { it.productId }
 
+        val validTransactions = dao.getAllTransactionsDirect().filter { !it.isCancelled }
+        val validTrxTimestampById = validTransactions.associate { it.id to it.timestamp }
+        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(DailyClosingHelper.todayDateString())
+
+        val sellerSoldItems = dao.getAllTransactionItemsDirect()
+            .filter { it.sellerId == seller.id && it.transactionId in validTrxTimestampById }
+
         val productDetails = sellerProductsRaw.map { prod ->
             val activeLots = lotsByProd[prod.id]?.filter { it.currentQty > 0 }.orEmpty()
+            val matchingItems = sellerSoldItems.filter { matchesProduct(it, prod) }
+            val totalSoldForProd = matchingItems.sumOf { it.quantity }
+            val todaySoldForProd = matchingItems
+                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) in todayStart..todayEnd }
+                .sumOf { it.quantity }
             ProductDetailItem(
                 product = prod,
                 seller = seller,
                 currentStock = activeLots.sumOf { it.currentQty },
-                activeLots = activeLots
+                activeLots = activeLots,
+                soldCount = totalSoldForProd,
+                todaySoldCount = todaySoldForProd
             )
         }
 
-        val validTrxIds = dao.getAllTransactionsDirect()
-            .filter { !it.isCancelled }
-            .map { it.id }
-            .toSet()
-        val sellerSoldItems = dao.getAllTransactionItemsDirect()
-            .filter { it.sellerId == seller.id && it.transactionId in validTrxIds }
         val sellerPayments = dao.getAllSellerPaymentsDirect()
             .filter { it.sellerId == seller.id }
 
@@ -603,24 +613,49 @@ class LapakRepository(private val dao: LapakDao) {
         getSellerSyncSnapshotDirect(seller.id)
     }
 
-    // Combined Products with real-time stock & seller details
+    private fun matchesProduct(item: TransactionItem, product: Product): Boolean {
+        if (item.productId > 0L && item.productId == product.id) return true
+        return item.productId == 0L &&
+            item.sellerId == product.sellerId &&
+            item.productName.trim().equals(product.name.trim(), ignoreCase = true)
+    }
+
+    // Combined Products with real-time stock, seller details, and strict transaction-derived soldCount
     val productsWithDetails: Flow<List<ProductDetailItem>> = combine(
         dao.getAllProductsFlow(),
         dao.getAllSellersFlow(),
-        dao.getAllStockLotsFlow()
-    ) { products, sellers, lots ->
+        dao.getAllStockLotsFlow(),
+        dao.getAllTransactionsFlow(),
+        dao.getAllTransactionItemsFlow()
+    ) { products, sellers, lots, transactions, txItems ->
         val sellerMap = sellers.associateBy { it.id }
         val lotMap = lots.groupBy { it.productId }
+        val validTrxTimestampById = transactions
+            .filter { !it.isCancelled }
+            .associate { it.id to it.timestamp }
+        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(DailyClosingHelper.todayDateString())
+
+        val validItemsBySeller = txItems
+            .filter { it.transactionId in validTrxTimestampById }
+            .groupBy { it.sellerId }
 
         products.map { product ->
             val seller = sellerMap[product.sellerId] ?: Seller(id = product.sellerId, name = "Penyetor #${product.sellerId}", whatsappNumber = "")
             val activeLots = lotMap[product.id]?.filter { it.currentQty > 0 } ?: emptyList()
             val currentStock = activeLots.sumOf { it.currentQty }
+            val sellerValidItems = validItemsBySeller[product.sellerId].orEmpty()
+            val matchingItems = sellerValidItems.filter { matchesProduct(it, product) }
+            val soldCount = matchingItems.sumOf { it.quantity }
+            val todaySoldCount = matchingItems
+                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) in todayStart..todayEnd }
+                .sumOf { it.quantity }
             ProductDetailItem(
                 product = product,
                 seller = seller,
                 currentStock = currentStock,
-                activeLots = activeLots
+                activeLots = activeLots,
+                soldCount = soldCount,
+                todaySoldCount = todaySoldCount
             )
         }
     }
@@ -1003,6 +1038,469 @@ data class FinancialData(
         dao.getSoldItemsForSeller(sellerId)
     }
 
+    fun summarizeSoldItems(items: List<TransactionItem>): List<SoldItemSummary> {
+        if (items.isEmpty()) return emptyList()
+        return items
+            .groupBy {
+                Triple(
+                    it.productName.trim().lowercase(),
+                    it.unit.trim().lowercase(),
+                    it.sellerSharePerUnit
+                )
+            }
+            .values
+            .map { group ->
+                val first = group.first()
+                SoldItemSummary(
+                    productName = first.productName,
+                    unit = first.unit,
+                    quantity = group.sumOf { it.quantity },
+                    sellerSharePerUnit = first.sellerSharePerUnit,
+                    totalSellerShare = group.sumOf { it.totalSellerShare }
+                )
+            }
+            .filter { it.quantity > 0 }
+            .sortedByDescending { it.quantity }
+    }
+
+    /**
+     * One-time idempotent migration reconciliation for databases upgraded from v5 -> v6:
+     * Marks legacy historical TransactionItems already covered by older SellerPayments (where paymentBatchId IS NULL)
+     * as `isPaidToVendor = true` chronologically so old already-paid days never leak into new payout receipts.
+     */
+    suspend fun reconcileLegacyPaidItemsForSeller(sellerId: Long) = withContext(Dispatchers.IO) {
+        val allSellerPayments = dao.getAllSellerPaymentsDirect()
+            .filter { it.sellerId == sellerId }
+            .sortedBy { it.paymentDate }
+        val legacyPayments = allSellerPayments.filter { it.paymentBatchId.isNullOrBlank() }
+        if (legacyPayments.isEmpty()) return@withContext
+
+        val trxTimestampById = dao.getAllTransactionsDirect()
+            .filter { !it.isCancelled }
+            .associate { it.id to it.timestamp }
+        val unpaidItems = dao.getUnpaidSoldItemsForSeller(sellerId)
+            .sortedBy { trxTimestampById[it.transactionId] ?: 0L }
+            .toMutableList()
+
+        for (legacyPay in legacyPayments) {
+            val legacyBatchId = "LEGACY-PAY-${legacyPay.id}"
+            var budget = legacyPay.amount
+            val matchedItemIds = mutableListOf<Long>()
+            val iterator = unpaidItems.iterator()
+            while (iterator.hasNext() && budget > 0.01) {
+                val item = iterator.next()
+                val itemTs = trxTimestampById[item.transactionId] ?: 0L
+                // Match chronologically up to this legacy payment's date (or oldest unpaid if timestamps match same day)
+                if (itemTs <= legacyPay.paymentDate + 60_000L && item.totalSellerShare <= budget + 0.01) {
+                    matchedItemIds.add(item.id)
+                    budget -= item.totalSellerShare
+                    iterator.remove()
+                }
+            }
+            if (matchedItemIds.isNotEmpty()) {
+                dao.markTransactionItemsPaid(matchedItemIds, legacyBatchId)
+            }
+            dao.updatePayment(legacyPay.copy(paymentBatchId = legacyBatchId))
+        }
+    }
+
+    /**
+     * Returns an isolated preview of unpaid items for [sellerId] scoped strictly to:
+     * - [SellerPayoutScope.TODAY_ONLY] (Default): ONLY today's WIB valid transactions with `isPaidToVendor = false`
+     * - [SellerPayoutScope.ALL_UNPAID]: ALL valid transactions with `isPaidToVendor = false`
+     * Guarantees 100% nominal match between `soldItems.sumOf { it.totalSellerShare }` and `totalRightsForScope`.
+     */
+    suspend fun getSellerUnpaidPayoutPreview(
+        sellerId: Long,
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SellerPayoutPreview = withContext(Dispatchers.IO) {
+        reconcileLegacyPaidItemsForSeller(sellerId)
+
+        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(todayStr)
+        val todayUnpaid = dao.getUnpaidSoldItemsForSellerInRange(sellerId, todayStart, todayEnd)
+        val allUnpaid = dao.getUnpaidSoldItemsForSeller(sellerId)
+
+        val selectedRaw = when (scope) {
+            SellerPayoutScope.TODAY_ONLY -> todayUnpaid
+            SellerPayoutScope.ALL_UNPAID -> allUnpaid
+        }
+
+        val summarized = summarizeSoldItems(selectedRaw)
+        val todayTotal = todayUnpaid.sumOf { it.totalSellerShare }
+        val allTotal = allUnpaid.sumOf { it.totalSellerShare }
+        val prevDaysTotal = (allTotal - todayTotal).coerceAtLeast(0.0)
+        val scopeTotal = summarized.sumOf { it.totalSellerShare }
+
+        val periodLabel = when (scope) {
+            SellerPayoutScope.TODAY_ONLY -> "Hari Ini (${DailyClosingHelper.formatDisplayDate(todayStr)})"
+            SellerPayoutScope.ALL_UNPAID -> "Semua Belum Dibayar (s.d. ${DailyClosingHelper.formatDisplayDate(todayStr)})"
+        }
+
+        SellerPayoutPreview(
+            scope = scope,
+            periodLabel = periodLabel,
+            soldItems = summarized,
+            itemIds = selectedRaw.map { it.id },
+            affectedTransactionIds = selectedRaw.map { it.transactionId }.toSet(),
+            totalRightsForScope = scopeTotal,
+            todayUnpaidTotal = todayTotal,
+            allUnpaidTotal = allTotal,
+            previousDaysUnpaidTotal = prevDaysTotal
+        )
+    }
+
+    /**
+     * Records a seller payout and atomically marks every TransactionItem included in the chosen scope
+     * as `isPaidToVendor = true` with a unique `paymentBatchId` so those items NEVER reappear on future receipts.
+     */
+    suspend fun recordSellerPaymentWithBatch(
+        sellerId: Long,
+        amount: Double,
+        notes: String,
+        method: String,
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SellerPaymentBatchResult = withContext(Dispatchers.IO) {
+        val preview = getSellerUnpaidPayoutPreview(sellerId, scope, nowMillis)
+        val batchId = "BATCH-$sellerId-$nowMillis"
+
+        val payment = SellerPayment(
+            sellerId = sellerId,
+            paymentDate = nowMillis,
+            amount = amount,
+            notes = notes.trim(),
+            paymentMethod = method,
+            paymentBatchId = batchId
+        )
+        val newId = dao.insertPayment(payment)
+        val savedPayment = payment.copy(id = newId)
+
+        if (preview.itemIds.isNotEmpty()) {
+            dao.markTransactionItemsPaid(preview.itemIds, batchId)
+        }
+
+        // Compute remaining unpaid balance cleanly after this payout
+        val remainingUnpaidFromItems = dao.getUnpaidSoldItemsForSeller(sellerId).sumOf { it.totalSellerShare }
+        val scopeShortfall = (preview.totalRightsForScope - amount).coerceAtLeast(0.0)
+        val remainingBalance = (remainingUnpaidFromItems + scopeShortfall).coerceAtLeast(0.0)
+
+        SellerPaymentBatchResult(
+            payment = savedPayment,
+            soldItems = preview.soldItems,
+            periodLabel = preview.periodLabel,
+            remainingBalanceAfterPayment = remainingBalance,
+            affectedTransactionIds = preview.affectedTransactionIds
+        )
+    }
+
+    /**
+     * Resolves the exact isolated menu items for viewing a saved payout receipt (or unpaid statement)
+     * without ever merging already-paid historical transactions from unrelated days.
+     */
+    suspend fun getSoldItemsForPaymentReceipt(
+        sellerId: Long,
+        payment: SellerPayment?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Pair<List<SoldItemSummary>, String> = withContext(Dispatchers.IO) {
+        reconcileLegacyPaidItemsForSeller(sellerId)
+
+        if (payment != null && !payment.paymentBatchId.isNullOrBlank()) {
+            val batchItems = dao.getSoldItemsByPaymentBatch(sellerId, payment.paymentBatchId)
+            val dateLabel = DailyClosingHelper.formatDisplayDate(
+                DailyClosingHelper.dateStringFromMillis(payment.paymentDate)
+            )
+            return@withContext summarizeSoldItems(batchItems) to "Setoran ($dateLabel)"
+        }
+
+        if (payment != null && payment.id > 0L) {
+            val payDateStr = DailyClosingHelper.dateStringFromMillis(payment.paymentDate)
+            val (start, end) = DailyClosingHelper.dayBoundsWib(payDateStr)
+            val sameDayItems = dao.getSoldItemsForSellerInRange(sellerId, start, end)
+            return@withContext summarizeSoldItems(sameDayItems) to "Hari Ini (${DailyClosingHelper.formatDisplayDate(payDateStr)})"
+        }
+
+        val todayPreview = getSellerUnpaidPayoutPreview(sellerId, SellerPayoutScope.TODAY_ONLY, nowMillis)
+        todayPreview.soldItems to todayPreview.periodLabel
+    }
+
+    /**
+     * Fetches chronological valid sales transaction history for a specific product (for "Cek Riwayat Transaksi Item").
+     */
+    suspend fun getProductSaleHistory(
+        sellerId: Long,
+        productId: Long,
+        productName: String
+    ): List<ProductSaleHistoryEntry> = withContext(Dispatchers.IO) {
+        val validTransactions = dao.getAllTransactionsDirect()
+            .filter { !it.isCancelled }
+            .associateBy { it.id }
+        val normalizedTarget = productName.trim().lowercase()
+
+        dao.getAllTransactionItemsDirect()
+            .filter { item ->
+                item.transactionId in validTransactions &&
+                    item.sellerId == sellerId &&
+                    (item.productId == productId ||
+                        (item.productId == 0L && item.productName.trim().lowercase() == normalizedTarget))
+            }
+            .mapNotNull { item ->
+                val trx = validTransactions[item.transactionId] ?: return@mapNotNull null
+                ProductSaleHistoryEntry(
+                    transactionId = trx.id,
+                    transactionItemId = item.id,
+                    transactionNumber = trx.transactionNumber,
+                    timestamp = trx.timestamp,
+                    quantity = item.quantity,
+                    unit = item.unit,
+                    unitPrice = item.unitPrice,
+                    sellerSharePerUnit = item.sellerSharePerUnit,
+                    totalSellerShare = item.totalSellerShare,
+                    subtotal = item.subtotal,
+                    paymentMethod = trx.paymentMethod,
+                    isPaidToVendor = item.isPaidToVendor,
+                    paymentBatchId = item.paymentBatchId
+                )
+            }
+            .sortedBy { it.timestamp }
+    }
+
+    /**
+     * Owner-only sold count correction: reconciles directly against the `transactions` & `transaction_items`
+     * tables so `SUM(TransactionItem.quantity)` remains the 100% single source of truth (never drifts or
+     * gets overwritten by cloud sync). Optionally syncs remaining stock in `stock_lots`.
+     */
+    suspend fun correctProductSoldCount(
+        sellerId: Long,
+        productId: Long,
+        targetSoldCount: Int,
+        todayOnly: Boolean = true,
+        adjustStock: Boolean = true,
+        reason: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<ProductSoldCorrectionResult> = withContext(Dispatchers.IO) {
+        if (targetSoldCount < 0) {
+            return@withContext Result.failure(IllegalArgumentException("Jumlah terjual tidak boleh negatif"))
+        }
+        val seller = dao.getSellerById(sellerId)
+            ?: return@withContext Result.failure(Exception("Penyetor tidak ditemukan"))
+        val product = dao.getProductById(productId)
+            ?: return@withContext Result.failure(Exception("Produk tidak ditemukan"))
+        if (product.sellerId != seller.id) {
+            return@withContext Result.failure(Exception("Produk tidak sesuai dengan penyetor"))
+        }
+
+        val validTransactions = dao.getAllTransactionsDirect()
+            .filter { !it.isCancelled }
+            .associateBy { it.id }
+        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(DailyClosingHelper.todayDateString(nowMillis))
+
+        val matchingItems = dao.getAllTransactionItemsDirect()
+            .filter { item ->
+                val trx = validTransactions[item.transactionId] ?: return@filter false
+                matchesProduct(item, product) && (!todayOnly || trx.timestamp in todayStart..todayEnd)
+            }
+
+        val currentSold = matchingItems.sumOf { it.quantity }
+        val delta = targetSoldCount - currentSold
+        if (delta == 0) {
+            return@withContext Result.success(
+                ProductSoldCorrectionResult(
+                    productId = productId,
+                    previousSoldCount = currentSold,
+                    newSoldCount = targetSoldCount,
+                    delta = 0,
+                    affectedTransactionIds = emptySet()
+                )
+            )
+        }
+
+        val cleanReason = reason.trim().ifBlank { "Koreksi jumlah terjual oleh Owner" }
+        val affectedTrxIds = mutableSetOf<Long>()
+
+        if (delta > 0) {
+            // Add an audited Owner correction transaction so SUM(TransactionItem.quantity) increases cleanly
+            val safePrice = product.sellingPrice.coerceAtLeast(0.0)
+            val safeShare = product.sellerShare.coerceIn(0.0, safePrice)
+            val safeProfit = (safePrice - safeShare).coerceAtLeast(0.0)
+            val subtotal = delta * safePrice
+            val totalShare = delta * safeShare
+            val totalProfit = delta * safeProfit
+            val trxNumber = "TRX-KOR-${nowMillis}"
+
+            val trxId = dao.insertTransaction(
+                LapakTransaction(
+                    transactionNumber = trxNumber,
+                    timestamp = nowMillis,
+                    totalAmount = subtotal,
+                    totalItemsCount = delta,
+                    cashReceived = subtotal,
+                    changeGiven = 0.0,
+                    paymentMethod = "Koreksi Owner",
+                    totalAdminProfit = totalProfit,
+                    totalSellerShare = totalShare
+                )
+            )
+            dao.insertTransactionItems(
+                listOf(
+                    TransactionItem(
+                        transactionId = trxId,
+                        productId = product.id,
+                        sellerId = seller.id,
+                        stockLotId = null,
+                        productName = product.name,
+                        sellerName = seller.name,
+                        unit = product.unit,
+                        unitPrice = safePrice,
+                        sellerSharePerUnit = safeShare,
+                        adminProfitPerUnit = safeProfit,
+                        quantity = delta,
+                        subtotal = subtotal,
+                        totalSellerShare = totalShare,
+                        totalAdminProfit = totalProfit,
+                        isPaidToVendor = false,
+                        paymentBatchId = null
+                    )
+                )
+            )
+            affectedTrxIds.add(trxId)
+
+            if (adjustStock) {
+                var toDeduct = delta
+                val activeLots = dao.getActiveStockLotsForProduct(product.id)
+                for (lot in activeLots) {
+                    if (toDeduct <= 0) break
+                    val take = minOf(lot.currentQty, toDeduct)
+                    dao.updateStockLot(lot.copy(currentQty = (lot.currentQty - take).coerceAtLeast(0)))
+                    toDeduct -= take
+                }
+                val deducted = delta - toDeduct
+                if (deducted > 0) {
+                    val finalStock = dao.getProductTotalStock(product.id)
+                    dao.insertMovement(
+                        StockMovement(
+                            productId = product.id,
+                            sellerId = seller.id,
+                            type = StockMovementType.KOREKSI,
+                            quantityChange = -deducted,
+                            finalStock = finalStock,
+                            reasonOrNote = "Koreksi terjual (+$delta ${product.unit}): $cleanReason",
+                            timestamp = nowMillis
+                        )
+                    )
+                }
+            }
+        } else {
+            // Reduce over-counted sales directly from unpaid items first (newest first), then paid if necessary
+            var toReduce = -delta
+            val sortedCandidates = matchingItems.sortedWith(
+                compareBy<TransactionItem> { it.isPaidToVendor } // false (unpaid) first
+                    .thenByDescending { validTransactions[it.transactionId]?.timestamp ?: 0L }
+                    .thenByDescending { it.id }
+            )
+
+            for (item in sortedCandidates) {
+                if (toReduce <= 0) break
+                val reduceHere = minOf(item.quantity, toReduce)
+                val newQty = item.quantity - reduceHere
+                affectedTrxIds.add(item.transactionId)
+
+                if (newQty > 0) {
+                    dao.updateTransactionItem(
+                        item.copy(
+                            quantity = newQty,
+                            subtotal = newQty * item.unitPrice,
+                            totalSellerShare = newQty * item.sellerSharePerUnit,
+                            totalAdminProfit = newQty * item.adminProfitPerUnit
+                        )
+                    )
+                } else {
+                    dao.deleteTransactionItem(item)
+                }
+                toReduce -= reduceHere
+            }
+
+            // Recalculate parent transaction totals or cancel if all items were removed
+            for (trxId in affectedTrxIds) {
+                val trx = dao.getTransactionById(trxId) ?: continue
+                val remainingItems = dao.getItemsForTransaction(trxId)
+                if (remainingItems.isEmpty()) {
+                    dao.updateTransaction(
+                        trx.copy(
+                            isCancelled = true,
+                            cancellationReason = "Koreksi Jumlah Terjual: $cleanReason",
+                            cancelledAt = nowMillis
+                        )
+                    )
+                } else {
+                    val newTotalAmount = remainingItems.sumOf { it.subtotal }
+                    val newTotalItems = remainingItems.sumOf { it.quantity }
+                    val newTotalShare = remainingItems.sumOf { it.totalSellerShare }
+                    val newTotalProfit = remainingItems.sumOf { it.totalAdminProfit }
+                    val adjustedCash = if (trx.cashReceived >= newTotalAmount) trx.cashReceived else newTotalAmount
+                    dao.updateTransaction(
+                        trx.copy(
+                            totalAmount = newTotalAmount,
+                            totalItemsCount = newTotalItems,
+                            totalSellerShare = newTotalShare,
+                            totalAdminProfit = newTotalProfit,
+                            cashReceived = adjustedCash,
+                            changeGiven = (adjustedCash - newTotalAmount).coerceAtLeast(0.0)
+                        )
+                    )
+                }
+            }
+
+            if (adjustStock) {
+                val restoreQty = -delta
+                val existingLots = dao.getAllStockLotsDirect()
+                    .filter { it.productId == product.id }
+                    .sortedByDescending { it.depositDate }
+                if (existingLots.isNotEmpty()) {
+                    val latestLot = existingLots.first()
+                    dao.updateStockLot(latestLot.copy(currentQty = latestLot.currentQty + restoreQty))
+                } else {
+                    dao.insertStockLot(
+                        StockLot(
+                            productId = product.id,
+                            sellerId = seller.id,
+                            initialQty = restoreQty,
+                            currentQty = restoreQty,
+                            unit = product.unit,
+                            sellingPrice = product.sellingPrice,
+                            sellerShare = product.sellerShare,
+                            notes = "Pengembalian stok dari koreksi terjual",
+                            depositDate = nowMillis
+                        )
+                    )
+                }
+                val finalStock = dao.getProductTotalStock(product.id)
+                dao.insertMovement(
+                    StockMovement(
+                        productId = product.id,
+                        sellerId = seller.id,
+                        type = StockMovementType.KOREKSI,
+                        quantityChange = restoreQty,
+                        finalStock = finalStock,
+                        reasonOrNote = "Koreksi terjual ($delta ${product.unit}): $cleanReason",
+                        timestamp = nowMillis
+                    )
+                )
+            }
+        }
+
+        Result.success(
+            ProductSoldCorrectionResult(
+                productId = productId,
+                previousSoldCount = currentSold,
+                newSoldCount = targetSoldCount,
+                delta = delta,
+                affectedTransactionIds = affectedTrxIds
+            )
+        )
+    }
+
     // Seller Payments
     val allPayments: Flow<List<SellerPayment>> = dao.getAllPaymentsFlow()
 
@@ -1285,6 +1783,8 @@ data class FinancialData(
             o.put("subtotal", it.subtotal)
             o.put("totalSellerShare", it.totalSellerShare)
             o.put("totalAdminProfit", it.totalAdminProfit)
+            o.put("isPaidToVendor", it.isPaidToVendor)
+            o.put("paymentBatchId", it.paymentBatchId ?: JSONObject.NULL)
             itemArr.put(o)
         }
         root.put("transactionItems", itemArr)
@@ -1300,6 +1800,7 @@ data class FinancialData(
             o.put("amount", p.amount)
             o.put("notes", p.notes)
             o.put("paymentMethod", p.paymentMethod)
+            o.put("paymentBatchId", p.paymentBatchId ?: JSONObject.NULL)
             payArr.put(o)
         }
         root.put("sellerPayments", payArr)
@@ -1478,7 +1979,9 @@ data class FinancialData(
                             quantity = o.getInt("quantity"),
                             subtotal = o.getDouble("subtotal"),
                             totalSellerShare = o.getDouble("totalSellerShare"),
-                            totalAdminProfit = o.getDouble("totalAdminProfit")
+                            totalAdminProfit = o.getDouble("totalAdminProfit"),
+                            isPaidToVendor = o.optBoolean("isPaidToVendor", false),
+                            paymentBatchId = if (o.isNull("paymentBatchId")) null else o.optString("paymentBatchId").ifBlank { null }
                         )
                     )
                 }
@@ -1497,7 +2000,8 @@ data class FinancialData(
                             paymentDate = o.getLong("paymentDate"),
                             amount = o.getDouble("amount"),
                             notes = o.optString("notes", ""),
-                            paymentMethod = o.optString("paymentMethod", "Tunai")
+                            paymentMethod = o.optString("paymentMethod", "Tunai"),
+                            paymentBatchId = if (o.isNull("paymentBatchId")) null else o.optString("paymentBatchId").ifBlank { null }
                         )
                     )
                 }
@@ -1797,6 +2301,11 @@ data class FinancialData(
             }
 
             // 1. Merge Transactions chronologically
+            val allLocalProducts = dao.getAllProductsDirect()
+            val productIdBySellerAndName = allLocalProducts.associate {
+                (it.sellerId to it.name.trim().lowercase()) to it.id
+            }
+
             val existingTrxByNumber = dao.getAllTransactionsDirect()
                 .associateBy { it.transactionNumber.trim() }
                 .toMutableMap()
@@ -1822,9 +2331,12 @@ data class FinancialData(
                     if (cloudTrx.items.isNotEmpty()) {
                         val localItems = cloudTrx.items.map { ci ->
                             val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName)
+                            val resolvedProductId = productIdBySellerAndName[
+                                resolvedSellerId to ci.productName.trim().lowercase()
+                            ] ?: 0L
                             TransactionItem(
                                 transactionId = insertedTrxId,
-                                productId = 0L,
+                                productId = resolvedProductId,
                                 sellerId = resolvedSellerId,
                                 stockLotId = 0L,
                                 productName = ci.productName,
@@ -1836,20 +2348,65 @@ data class FinancialData(
                                 quantity = ci.quantity,
                                 subtotal = ci.subtotal,
                                 totalSellerShare = ci.totalSellerShare,
-                                totalAdminProfit = ci.totalAdminProfit
+                                totalAdminProfit = ci.totalAdminProfit,
+                                isPaidToVendor = ci.isPaidToVendor,
+                                paymentBatchId = ci.paymentBatchId
                             )
                         }
                         dao.insertTransactionItems(localItems)
                     }
                     importedCount++
-                } else if (!existing.isCancelled && cloudTrx.cancelled) {
-                    dao.updateTransaction(
-                        existing.copy(
-                            isCancelled = true,
-                            cancellationReason = cloudTrx.cancellationReason.ifBlank { existing.cancellationReason }
+                } else {
+                    val trxChanged = (!existing.isCancelled && cloudTrx.cancelled) ||
+                        existing.totalAmount != cloudTrx.totalAmount ||
+                        existing.totalItemsCount != cloudTrx.totalItemsCount ||
+                        existing.totalSellerShare != cloudTrx.totalSellerShare
+                    if (trxChanged) {
+                        dao.updateTransaction(
+                            existing.copy(
+                                isCancelled = existing.isCancelled || cloudTrx.cancelled,
+                                cancellationReason = cloudTrx.cancellationReason.ifBlank { existing.cancellationReason },
+                                totalAmount = cloudTrx.totalAmount,
+                                totalItemsCount = cloudTrx.totalItemsCount,
+                                cashReceived = cloudTrx.cashReceived,
+                                changeGiven = cloudTrx.changeGiven,
+                                totalAdminProfit = cloudTrx.totalAdminProfit,
+                                totalSellerShare = cloudTrx.totalSellerShare
+                            )
                         )
-                    )
-                    importedCount++
+                        importedCount++
+                    }
+
+                    // Propagate cloud isPaidToVendor / paymentBatchId / corrected quantity updates to local items
+                    if (cloudTrx.items.isNotEmpty()) {
+                        val localItems = dao.getItemsForTransaction(existing.id)
+                        val updatedItems = mutableListOf<TransactionItem>()
+                        for (localItem in localItems) {
+                            val matchingCloud = cloudTrx.items.firstOrNull { ci ->
+                                ci.productName.trim().equals(localItem.productName.trim(), ignoreCase = true) &&
+                                    ci.sellerName.trim().equals(localItem.sellerName.trim(), ignoreCase = true)
+                            } ?: continue
+                            val paidChanged = !localItem.isPaidToVendor && matchingCloud.isPaidToVendor
+                            val batchChanged = localItem.paymentBatchId.isNullOrBlank() && !matchingCloud.paymentBatchId.isNullOrBlank()
+                            val qtyChanged = localItem.quantity != matchingCloud.quantity && matchingCloud.quantity > 0
+                            if (paidChanged || batchChanged || qtyChanged) {
+                                updatedItems.add(
+                                    localItem.copy(
+                                        quantity = if (qtyChanged) matchingCloud.quantity else localItem.quantity,
+                                        subtotal = if (qtyChanged) matchingCloud.subtotal else localItem.subtotal,
+                                        totalSellerShare = if (qtyChanged) matchingCloud.totalSellerShare else localItem.totalSellerShare,
+                                        totalAdminProfit = if (qtyChanged) matchingCloud.totalAdminProfit else localItem.totalAdminProfit,
+                                        isPaidToVendor = localItem.isPaidToVendor || matchingCloud.isPaidToVendor,
+                                        paymentBatchId = localItem.paymentBatchId ?: matchingCloud.paymentBatchId
+                                    )
+                                )
+                            }
+                        }
+                        if (updatedItems.isNotEmpty()) {
+                            dao.updateTransactionItems(updatedItems)
+                            importedCount++
+                        }
+                    }
                 }
             }
 

@@ -314,7 +314,9 @@ data class TransactionItem(
     val quantity: Int,
     val subtotal: Double,
     val totalSellerShare: Double,
-    val totalAdminProfit: Double
+    val totalAdminProfit: Double,
+    val isPaidToVendor: Boolean = false,
+    val paymentBatchId: String? = null
 )
 
 @Entity(
@@ -335,7 +337,8 @@ data class SellerPayment(
     val paymentDate: Long = System.currentTimeMillis(),
     val amount: Double,
     val notes: String = "",
-    val paymentMethod: String = "Tunai"
+    val paymentMethod: String = "Tunai",
+    val paymentBatchId: String? = null
 )
 
 @Entity(tableName = "operating_expenses")
@@ -592,4 +595,53 @@ data class SoldItemSummary(
     val quantity: Int,
     val sellerSharePerUnit: Double,
     val totalSellerShare: Double
+)
+
+enum class SellerPayoutScope {
+    TODAY_ONLY,
+    ALL_UNPAID
+}
+
+data class SellerPayoutPreview(
+    val scope: SellerPayoutScope,
+    val periodLabel: String,
+    val soldItems: List<SoldItemSummary>,
+    val itemIds: List<Long>,
+    val affectedTransactionIds: Set<Long>,
+    val totalRightsForScope: Double,
+    val todayUnpaidTotal: Double,
+    val allUnpaidTotal: Double,
+    val previousDaysUnpaidTotal: Double
+)
+
+data class SellerPaymentBatchResult(
+    val payment: SellerPayment,
+    val soldItems: List<SoldItemSummary>,
+    val periodLabel: String,
+    val remainingBalanceAfterPayment: Double,
+    val affectedTransactionIds: Set<Long>
+)
+
+data class ProductSaleHistoryEntry(
+    val transactionId: Long,
+    val transactionItemId: Long,
+    val transactionNumber: String,
+    val timestamp: Long,
+    val quantity: Int,
+    val unit: String,
+    val unitPrice: Double,
+    val sellerSharePerUnit: Double,
+    val totalSellerShare: Double,
+    val subtotal: Double,
+    val paymentMethod: String,
+    val isPaidToVendor: Boolean,
+    val paymentBatchId: String? = null
+)
+
+data class ProductSoldCorrectionResult(
+    val productId: Long,
+    val previousSoldCount: Int,
+    val newSoldCount: Int,
+    val delta: Int,
+    val affectedTransactionIds: Set<Long>
 )

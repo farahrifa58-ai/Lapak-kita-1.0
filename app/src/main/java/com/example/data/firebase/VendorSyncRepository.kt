@@ -120,6 +120,8 @@ class VendorSyncRepository(
                 "adminProfitPerUnit" to safeAdminProfit,
                 "stock" to safeStock,
                 "currentStock" to safeStock,
+                "soldCount" to detail.soldCount.coerceAtLeast(0),
+                "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
                 "isActive" to p.isActive
             )
         }

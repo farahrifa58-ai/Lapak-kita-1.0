@@ -119,6 +119,22 @@ interface LapakDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransactionItems(items: List<TransactionItem>)
 
+    @Update
+    suspend fun updateTransactionItem(item: TransactionItem)
+
+    @Update
+    suspend fun updateTransactionItems(items: List<TransactionItem>)
+
+    @Delete
+    suspend fun deleteTransactionItem(item: TransactionItem)
+
+    @Query("""
+        UPDATE transaction_items 
+        SET isPaidToVendor = 1, paymentBatchId = :batchId 
+        WHERE id IN (:itemIds)
+    """)
+    suspend fun markTransactionItemsPaid(itemIds: List<Long>, batchId: String)
+
     @Query("""
         SELECT ti.* FROM transaction_items ti 
         INNER JOIN transactions t ON ti.transactionId = t.id 
@@ -135,6 +151,61 @@ interface LapakDao {
     """)
     suspend fun getSoldItemsForSeller(sellerId: Long): List<TransactionItem>
 
+    @Query("""
+        SELECT ti.* FROM transaction_items ti 
+        INNER JOIN transactions t ON ti.transactionId = t.id 
+        WHERE ti.sellerId = :sellerId AND t.isCancelled = 0 AND ti.isPaidToVendor = 0
+        ORDER BY t.timestamp ASC
+    """)
+    suspend fun getUnpaidSoldItemsForSeller(sellerId: Long): List<TransactionItem>
+
+    @Query("""
+        SELECT ti.* FROM transaction_items ti 
+        INNER JOIN transactions t ON ti.transactionId = t.id 
+        WHERE ti.sellerId = :sellerId AND t.isCancelled = 0 AND ti.isPaidToVendor = 0
+          AND t.timestamp >= :startMillis AND t.timestamp <= :endMillis
+        ORDER BY t.timestamp ASC
+    """)
+    suspend fun getUnpaidSoldItemsForSellerInRange(
+        sellerId: Long,
+        startMillis: Long,
+        endMillis: Long
+    ): List<TransactionItem>
+
+    @Query("""
+        SELECT ti.* FROM transaction_items ti 
+        INNER JOIN transactions t ON ti.transactionId = t.id 
+        WHERE ti.sellerId = :sellerId AND t.isCancelled = 0 AND ti.paymentBatchId = :batchId
+        ORDER BY t.timestamp ASC
+    """)
+    suspend fun getSoldItemsByPaymentBatch(sellerId: Long, batchId: String): List<TransactionItem>
+
+    @Query("""
+        SELECT ti.* FROM transaction_items ti 
+        INNER JOIN transactions t ON ti.transactionId = t.id 
+        WHERE ti.sellerId = :sellerId AND t.isCancelled = 0
+          AND t.timestamp >= :startMillis AND t.timestamp <= :endMillis
+        ORDER BY t.timestamp ASC
+    """)
+    suspend fun getSoldItemsForSellerInRange(
+        sellerId: Long,
+        startMillis: Long,
+        endMillis: Long
+    ): List<TransactionItem>
+
+    @Query("""
+        SELECT IFNULL(SUM(ti.quantity), 0) FROM transaction_items ti
+        INNER JOIN transactions t ON ti.transactionId = t.id
+        WHERE t.isCancelled = 0
+          AND ti.sellerId = :sellerId
+          AND (ti.productId = :productId OR (ti.productId = 0 AND LOWER(TRIM(ti.productName)) = LOWER(TRIM(:productName))))
+    """)
+    suspend fun getValidSoldCountForProduct(
+        sellerId: Long,
+        productId: Long,
+        productName: String
+    ): Int
+
     // Seller Payments
     @Query("SELECT * FROM seller_payments ORDER BY paymentDate DESC")
     fun getAllPaymentsFlow(): Flow<List<SellerPayment>>
@@ -144,6 +215,9 @@ interface LapakDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPayment(payment: SellerPayment): Long
+
+    @Update
+    suspend fun updatePayment(payment: SellerPayment)
 
     @Delete
     suspend fun deletePayment(payment: SellerPayment)

@@ -56,7 +56,8 @@ data class SellerPayoutReceiptState(
     val payment: SellerPayment,
     val seller: Seller,
     val remainingBalance: Double,
-    val soldItems: List<SoldItemSummary> = emptyList()
+    val soldItems: List<SoldItemSummary> = emptyList(),
+    val periodLabel: String = ""
 )
 
 data class WebPortalSyncFeedback(
@@ -2163,28 +2164,95 @@ class LapakViewModel(
     private val _lastSellerPaymentReceipt = MutableStateFlow<SellerPayoutReceiptState?>(null)
     val lastSellerPaymentReceipt: StateFlow<SellerPayoutReceiptState?> = _lastSellerPaymentReceipt.asStateFlow()
 
-    suspend fun getSoldItemsSummary(sellerId: Long): List<SoldItemSummary> {
-        val items = repository.getSoldItemsForSeller(sellerId)
-        return items.groupBy { it.productId to it.productName }
-            .map { (key, group) ->
-                SoldItemSummary(
-                    productName = key.second,
-                    unit = group.first().unit,
-                    quantity = group.sumOf { it.quantity },
-                    sellerSharePerUnit = group.first().sellerSharePerUnit,
-                    totalSellerShare = group.sumOf { it.totalSellerShare }
-                )
+    suspend fun getSellerPayoutPreview(
+        sellerId: Long,
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY
+    ): SellerPayoutPreview {
+        return repository.getSellerUnpaidPayoutPreview(sellerId, scope)
+    }
+
+    suspend fun getSoldItemsSummary(
+        sellerId: Long,
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY
+    ): List<SoldItemSummary> {
+        return repository.getSellerUnpaidPayoutPreview(sellerId, scope).soldItems
+    }
+
+    suspend fun getProductSaleHistory(
+        sellerId: Long,
+        productId: Long,
+        productName: String
+    ): List<ProductSaleHistoryEntry> {
+        return repository.getProductSaleHistory(sellerId, productId, productName)
+    }
+
+    fun correctProductSoldCount(
+        sellerId: Long,
+        productId: Long,
+        targetSoldCount: Int,
+        todayOnly: Boolean = true,
+        adjustStock: Boolean = true,
+        reason: String = "",
+        onSuccess: (ProductSoldCorrectionResult) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (!isOwner.value) {
+            onError("Hanya Owner yang berwenang mengoreksi jumlah terjual.")
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.correctProductSoldCount(
+                sellerId = sellerId,
+                productId = productId,
+                targetSoldCount = targetSoldCount,
+                todayOnly = todayOnly,
+                adjustStock = adjustStock,
+                reason = reason
+            )
+            if (res.isSuccess) {
+                val result = res.getOrThrow()
+                if (canWriteToCloud() && _isOnline.value && result.affectedTransactionIds.isNotEmpty()) {
+                    trackBackgroundJob(
+                        viewModelScope.launch(Dispatchers.IO) {
+                            var allSynced = true
+                            for (trxId in result.affectedTransactionIds) {
+                                val trx = repository.getTransactionById(trxId) ?: continue
+                                val items = repository.getItemsForTransactionDirect(trxId)
+                                val syncRes = financialSyncRepository.syncTransactionToFirestore(
+                                    transaction = trx,
+                                    items = items,
+                                    expectedUid = currentUserId
+                                )
+                                if (syncRes.isFailure) allSynced = false
+                            }
+                            if (allSynced) markCloudSyncedNow() else markPendingCloudSync()
+                        }
+                    )
+                } else if (result.affectedTransactionIds.isNotEmpty()) {
+                    markPendingCloudSync()
+                }
+                syncSingleSellerToCloud(sellerId)
+                onSuccess(result)
+            } else {
+                onError(res.exceptionOrNull()?.message ?: "Gagal mengoreksi jumlah terjual")
             }
-            .sortedByDescending { it.quantity }
+        }
     }
 
     fun showSellerPaymentReceipt(
         payment: SellerPayment,
         seller: Seller,
         remainingBalance: Double,
-        soldItems: List<SoldItemSummary> = emptyList()
+        soldItems: List<SoldItemSummary> = emptyList(),
+        periodLabel: String = ""
     ) {
-        _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(payment, seller, remainingBalance, soldItems)
+        _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(
+            payment = payment,
+            seller = seller,
+            remainingBalance = remainingBalance,
+            soldItems = soldItems,
+            periodLabel = periodLabel
+        )
     }
 
     fun clearSellerPaymentReceipt() {
@@ -2195,72 +2263,94 @@ class LapakViewModel(
         viewModelScope.launch {
             val payments = repository.allPayments.first()
             val latest = payments.filter { it.sellerId == sellerDetail.seller.id }.maxByOrNull { it.paymentDate }
-            val soldItems = getSoldItemsSummary(sellerDetail.seller.id)
+            val (soldItems, periodLabel) = repository.getSoldItemsForPaymentReceipt(sellerDetail.seller.id, latest)
             if (latest != null) {
                 _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(
-                    latest,
-                    sellerDetail.seller,
-                    sellerDetail.remainingBalance,
-                    soldItems
+                    payment = latest,
+                    seller = sellerDetail.seller,
+                    remainingBalance = sellerDetail.remainingBalance,
+                    soldItems = soldItems,
+                    periodLabel = periodLabel
                 )
             } else {
                 val statement = SellerPayment(
                     id = 0,
                     sellerId = sellerDetail.seller.id,
                     paymentDate = System.currentTimeMillis(),
-                    amount = sellerDetail.totalPaid,
+                    amount = 0.0,
                     notes = "Rekapitulasi Setoran ke Penjual",
                     paymentMethod = "Tunai"
                 )
                 _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(
-                    statement,
-                    sellerDetail.seller,
-                    sellerDetail.remainingBalance,
-                    soldItems
+                    payment = statement,
+                    seller = sellerDetail.seller,
+                    remainingBalance = sellerDetail.remainingBalance,
+                    soldItems = soldItems,
+                    periodLabel = periodLabel
                 )
             }
         }
     }
 
-    // Seller Payout Settlements
+    // Seller Payout Settlements (strictly isolated per day / unpaid batch)
     fun recordSellerPayment(
         sellerId: Long,
         amount: Double,
         notes: String,
         method: String,
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
         onDone: (SellerPayment) -> Unit
     ) {
         viewModelScope.launch {
-            val payment = SellerPayment(
+            val batchResult = repository.recordSellerPaymentWithBatch(
                 sellerId = sellerId,
                 amount = amount,
                 notes = notes,
-                paymentMethod = method
+                method = method,
+                scope = scope
             )
-            val newId = repository.recordSellerPayment(payment)
-            val savedPayment = payment.copy(id = newId)
+            val savedPayment = batchResult.payment
             val seller = rawSellers.value.firstOrNull { it.id == sellerId }
-            val soldItems = getSoldItemsSummary(sellerId)
-            val currentDetail = sellersWithStats.value.firstOrNull { it.seller.id == sellerId }
-            val newRemaining = ((currentDetail?.remainingBalance ?: 0.0) - amount).coerceAtLeast(0.0)
+            val newRemaining = batchResult.remainingBalanceAfterPayment
             val payoutStatus = when {
                 newRemaining <= 0.0 -> "LUNAS"
                 amount > 0.0 -> "SEBAGIAN"
                 else -> "BELUM_DIBAYAR"
             }
             if (seller != null) {
-                _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(savedPayment, seller, newRemaining, soldItems)
+                _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(
+                    payment = savedPayment,
+                    seller = seller,
+                    remainingBalance = newRemaining,
+                    soldItems = batchResult.soldItems,
+                    periodLabel = batchResult.periodLabel
+                )
             }
             if (canWriteToCloud() && _isOnline.value) {
                 trackBackgroundJob(
                     viewModelScope.launch(Dispatchers.IO) {
-                        val syncRes = financialSyncRepository.syncSettlementToFirestore(
+                        val settlementRes = financialSyncRepository.syncSettlementToFirestore(
                             payment = savedPayment,
                             seller = seller,
                             status = payoutStatus,
                             expectedUid = currentUserId
                         )
-                        if (syncRes.isSuccess) markCloudSyncedNow() else markPendingCloudSync()
+                        var allTrxSynced = true
+                        for (trxId in batchResult.affectedTransactionIds) {
+                            val trx = repository.getTransactionById(trxId) ?: continue
+                            val items = repository.getItemsForTransactionDirect(trxId)
+                            val trxRes = financialSyncRepository.syncTransactionToFirestore(
+                                transaction = trx,
+                                items = items,
+                                expectedUid = currentUserId
+                            )
+                            if (trxRes.isFailure) allTrxSynced = false
+                        }
+                        if (settlementRes.isSuccess && allTrxSynced) {
+                            markCloudSyncedNow()
+                        } else {
+                            markPendingCloudSync()
+                        }
                     }
                 )
             } else {
@@ -2312,7 +2402,8 @@ class LapakViewModel(
         payment: SellerPayment,
         seller: Seller,
         remainingBalance: Double,
-        soldItems: List<SoldItemSummary> = emptyList()
+        soldItems: List<SoldItemSummary> = emptyList(),
+        periodLabel: String = ""
     ) {
         val settings = appSettings.value
         val paperSize = settings.printerPaperSize
@@ -2326,7 +2417,8 @@ class LapakViewModel(
                     shopProfile = shopProfile.value,
                     remainingBalance = remainingBalance,
                     soldItems = soldItems,
-                    paperSize = paperSize
+                    paperSize = paperSize,
+                    periodLabel = periodLabel
                 )
                 val res = com.example.util.BluetoothThermalPrinter.printEscPosText(context, btAddress, escText)
                 if (res.isSuccess) {
@@ -2338,14 +2430,14 @@ class LapakViewModel(
                         Toast.LENGTH_LONG
                     ).show()
                     val html = com.example.util.ReceiptPrinter.buildSellerPayoutReceiptHtml(
-                        payment, seller, shopProfile.value, remainingBalance, soldItems, paperSize
+                        payment, seller, shopProfile.value, remainingBalance, soldItems, paperSize, periodLabel
                     )
                     com.example.util.ReceiptPrinter.printHtml(context, html, "Bukti_Bayar_${seller.name}")
                 }
             }
         } else {
             val html = com.example.util.ReceiptPrinter.buildSellerPayoutReceiptHtml(
-                payment, seller, shopProfile.value, remainingBalance, soldItems, paperSize
+                payment, seller, shopProfile.value, remainingBalance, soldItems, paperSize, periodLabel
             )
             com.example.util.ReceiptPrinter.printHtml(context, html, "Bukti_Bayar_${seller.name}")
         }
@@ -2387,14 +2479,16 @@ class LapakViewModel(
         payment: SellerPayment,
         seller: Seller,
         remainingBalance: Double,
-        soldItems: List<SoldItemSummary> = emptyList()
+        soldItems: List<SoldItemSummary> = emptyList(),
+        periodLabel: String = ""
     ): String {
         return com.example.util.ReceiptPrinter.formatSellerPayoutReceiptText(
             payment,
             seller,
             shopProfile.value,
             remainingBalance,
-            soldItems
+            soldItems,
+            periodLabel
         )
     }
 

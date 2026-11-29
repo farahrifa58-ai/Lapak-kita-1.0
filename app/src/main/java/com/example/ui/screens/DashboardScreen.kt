@@ -24,6 +24,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.SellerPayoutPreview
+import com.example.data.model.SellerPayoutScope
 import com.example.data.model.SoldItemSummary
 import com.example.data.model.ThemeMode
 import com.example.data.repository.SellerDetailItem
@@ -61,14 +63,17 @@ fun DashboardScreen(
     var showQuickDepositDialog by remember { mutableStateOf(false) }
     var showQuickPayoutPicker by remember { mutableStateOf(false) }
     var paymentTargetSeller by remember { mutableStateOf<SellerDetailItem?>(null) }
-    var soldItemsForPayment by remember { mutableStateOf<List<SoldItemSummary>>(emptyList()) }
+    var payoutScope by remember(paymentTargetSeller?.seller?.id) {
+        mutableStateOf(SellerPayoutScope.TODAY_ONLY)
+    }
+    var payoutPreview by remember { mutableStateOf<SellerPayoutPreview?>(null) }
 
-    LaunchedEffect(paymentTargetSeller) {
+    LaunchedEffect(paymentTargetSeller, payoutScope) {
         val target = paymentTargetSeller
-        soldItemsForPayment = if (target != null) {
-            viewModel.getSoldItemsSummary(target.seller.id)
+        payoutPreview = if (target != null) {
+            viewModel.getSellerPayoutPreview(target.seller.id, payoutScope)
         } else {
-            emptyList()
+            null
         }
     }
 
@@ -716,13 +721,17 @@ fun DashboardScreen(
         SellerPaymentDialog(
             sellerDetail = sellerDetail,
             lang = lang,
-            soldItems = soldItemsForPayment,
-            onConfirm = { amount, notes, method ->
+            soldItems = payoutPreview?.soldItems.orEmpty(),
+            payoutPreview = payoutPreview,
+            selectedScope = payoutScope,
+            onScopeChange = { payoutScope = it },
+            onConfirm = { amount, notes, method, scopeSelected ->
                 viewModel.recordSellerPayment(
                     sellerId = sellerDetail.seller.id,
                     amount = amount,
                     notes = notes,
-                    method = method
+                    method = method,
+                    scope = scopeSelected
                 ) {
                     paymentTargetSeller = null
                     Toast.makeText(
@@ -745,13 +754,15 @@ fun DashboardScreen(
             shopProfile = shopProfile,
             lang = lang,
             soldItems = state.soldItems,
+            periodLabel = state.periodLabel,
             onPrint = {
                 viewModel.printSellerPayoutReceipt(
                     context = context,
                     payment = state.payment,
                     seller = state.seller,
                     remainingBalance = state.remainingBalance,
-                    soldItems = state.soldItems
+                    soldItems = state.soldItems,
+                    periodLabel = state.periodLabel
                 )
             },
             onShareWhatsApp = { text -> viewModel.shareTextToWhatsApp(context, text, state.seller.whatsappNumber) },

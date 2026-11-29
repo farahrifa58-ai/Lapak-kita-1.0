@@ -78,6 +78,10 @@ fun SellersScreen(
     var addProductTargetSellerId by remember { mutableStateOf<Long?>(null) }
     var editTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var deleteTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
+    var saleHistoryTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
+    var saleHistoryEntries by remember { mutableStateOf<List<ProductSaleHistoryEntry>>(emptyList()) }
+    var isLoadingSaleHistory by remember { mutableStateOf(false) }
+    var correctSoldTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var showSellerMonthPicker by remember { mutableStateOf(false) }
     var showSellerExportDialog by remember { mutableStateOf(false) }
     var exportTargetSellerId by remember { mutableStateOf<Long?>(null) }
@@ -487,6 +491,8 @@ fun SellersScreen(
                         onAddProduct = { addProductTargetSellerId = item.seller.id },
                         onEditProduct = { prodItem -> editTargetProduct = prodItem },
                         onDeleteProduct = { prodItem -> deleteTargetProduct = prodItem },
+                        onViewSaleHistory = { prodItem -> saleHistoryTargetProduct = prodItem },
+                        onCorrectSoldCount = { prodItem -> correctSoldTargetProduct = prodItem },
                         onExportSellerReport = {
                             exportTargetSellerId = item.seller.id
                             lastSavedReportFile = null
@@ -778,29 +784,36 @@ fun SellersScreen(
         )
     }
 
-    var soldItemsForPayment by remember { mutableStateOf<List<SoldItemSummary>>(emptyList()) }
+    var payoutScope by remember(paymentTargetSellerDetail?.seller?.id) {
+        mutableStateOf(SellerPayoutScope.TODAY_ONLY)
+    }
+    var payoutPreview by remember { mutableStateOf<SellerPayoutPreview?>(null) }
 
-    LaunchedEffect(paymentTargetSellerDetail) {
+    LaunchedEffect(paymentTargetSellerDetail, payoutScope) {
         val target = paymentTargetSellerDetail
-        soldItemsForPayment = if (target != null) {
-            viewModel.getSoldItemsSummary(target.seller.id)
+        payoutPreview = if (target != null) {
+            viewModel.getSellerPayoutPreview(target.seller.id, payoutScope)
         } else {
-            emptyList()
+            null
         }
     }
 
-    // Payout Settlement Dialog
+    // Payout Settlement Dialog (strictly scoped to Today Only by default, with optional All Unpaid toggle)
     paymentTargetSellerDetail?.let { sellerDetail ->
         SellerPaymentDialog(
             sellerDetail = sellerDetail,
             lang = lang,
-            soldItems = soldItemsForPayment,
-            onConfirm = { amount, notes, method ->
+            soldItems = payoutPreview?.soldItems.orEmpty(),
+            payoutPreview = payoutPreview,
+            selectedScope = payoutScope,
+            onScopeChange = { payoutScope = it },
+            onConfirm = { amount, notes, method, scopeSelected ->
                 viewModel.recordSellerPayment(
                     sellerId = sellerDetail.seller.id,
                     amount = amount,
                     notes = notes,
-                    method = method
+                    method = method,
+                    scope = scopeSelected
                 ) {
                     paymentTargetSellerDetail = null
                     Toast.makeText(context, "Setoran ${LapakViewModel.formatRupiah(amount)} berhasil dicatat!", Toast.LENGTH_SHORT).show()
@@ -819,13 +832,15 @@ fun SellersScreen(
             shopProfile = shopProfile,
             lang = lang,
             soldItems = state.soldItems,
+            periodLabel = state.periodLabel,
             onPrint = {
                 viewModel.printSellerPayoutReceipt(
                     context = context,
                     payment = state.payment,
                     seller = state.seller,
                     remainingBalance = state.remainingBalance,
-                    soldItems = state.soldItems
+                    soldItems = state.soldItems,
+                    periodLabel = state.periodLabel
                 )
             },
             onShareWhatsApp = { text -> viewModel.shareTextToWhatsApp(context, text, state.seller.whatsappNumber) },
@@ -882,8 +897,79 @@ fun SellersScreen(
             onEditStock = { prodItem -> editStockTargetProduct = prodItem },
             onEditProduct = { prodItem -> editTargetProduct = prodItem },
             onDeleteProduct = { prodItem -> deleteTargetProduct = prodItem },
+            onViewSaleHistory = { prodItem -> saleHistoryTargetProduct = prodItem },
+            onCorrectSoldCount = if (isOwner) { prodItem -> correctSoldTargetProduct = prodItem } else null,
             onAddProduct = { addProductTargetSellerId = freshSellerDetail.seller.id },
             onDismiss = { stockDetailTargetSeller = null }
+        )
+    }
+
+    // Load chronological transaction history whenever a product is selected for audit
+    LaunchedEffect(saleHistoryTargetProduct, allProductsWithDetails) {
+        val target = saleHistoryTargetProduct
+        if (target != null) {
+            isLoadingSaleHistory = true
+            saleHistoryEntries = viewModel.getProductSaleHistory(
+                sellerId = target.seller.id,
+                productId = target.product.id,
+                productName = target.product.name
+            )
+            isLoadingSaleHistory = false
+        } else {
+            saleHistoryEntries = emptyList()
+            isLoadingSaleHistory = false
+        }
+    }
+
+    // Per-Item Transaction History Dialog ("Cek Riwayat Transaksi Item")
+    saleHistoryTargetProduct?.let { selectedProd ->
+        val freshProd = remember(allProductsWithDetails, selectedProd.product.id) {
+            allProductsWithDetails.firstOrNull { it.product.id == selectedProd.product.id } ?: selectedProd
+        }
+        ProductSaleHistoryDialog(
+            productDetail = freshProd,
+            historyEntries = saleHistoryEntries,
+            isLoading = isLoadingSaleHistory,
+            isOwner = isOwner,
+            onCorrectSoldCount = if (isOwner) {
+                {
+                    saleHistoryTargetProduct = null
+                    correctSoldTargetProduct = freshProd
+                }
+            } else null,
+            onDismiss = { saleHistoryTargetProduct = null }
+        )
+    }
+
+    // Owner-Only Sold Count Correction Dialog ("Koreksi Jumlah Terjual")
+    correctSoldTargetProduct?.let { selectedProd ->
+        val freshProd = remember(allProductsWithDetails, selectedProd.product.id) {
+            allProductsWithDetails.firstOrNull { it.product.id == selectedProd.product.id } ?: selectedProd
+        }
+        CorrectSoldCountDialog(
+            productDetail = freshProd,
+            onConfirm = { targetSold, todayOnly, adjustStock, reason ->
+                viewModel.correctProductSoldCount(
+                    sellerId = freshProd.seller.id,
+                    productId = freshProd.product.id,
+                    targetSoldCount = targetSold,
+                    todayOnly = todayOnly,
+                    adjustStock = adjustStock,
+                    reason = reason,
+                    onSuccess = { res ->
+                        correctSoldTargetProduct = null
+                        Toast.makeText(
+                            context,
+                            "Jumlah terjual ${freshProd.product.name} dikoreksi: ${res.previousSoldCount} → ${res.newSoldCount} ${freshProd.product.unit}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    },
+                    onError = { err ->
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    }
+                )
+            },
+            onDismiss = { correctSoldTargetProduct = null }
         )
     }
 
@@ -1078,6 +1164,8 @@ fun SellerCard(
     onAddProduct: () -> Unit,
     onEditProduct: (ProductDetailItem) -> Unit,
     onDeleteProduct: (ProductDetailItem) -> Unit,
+    onViewSaleHistory: (ProductDetailItem) -> Unit = {},
+    onCorrectSoldCount: (ProductDetailItem) -> Unit = {},
     onExportSellerReport: () -> Unit = {}
 ) {
     val lapakColors = LocalLapakColors.current
@@ -1385,87 +1473,146 @@ fun SellerCard(
                             )
                         } else {
                             productsWithStock.forEach { prodItem ->
-                                Row(
+                                Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
-                                        Text(
-                                            text = prodItem.product.name,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 3,
-                                            softWrap = true,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = if (isOwner) {
-                                                "Jual ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} • Hak ${LapakViewModel.formatRupiah(prodItem.product.sellerShare)} • Komisi ${LapakViewModel.formatRupiah(prodItem.product.adminProfitPerUnit)}"
-                                            } else {
-                                                "Harga Jual ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} / ${prodItem.product.unit}"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
                                     Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Surface(
-                                            onClick = { onEditStock(prodItem) },
-                                            color = if (prodItem.currentStock > 0) lapakColors.stockSafeBg else lapakColors.stockEmptyBg,
-                                            shape = RoundedCornerShape(6.dp),
-                                            modifier = Modifier.testTag("edit_seller_stock_${prodItem.product.id}")
+                                        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                            Text(
+                                                text = prodItem.product.name,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 3,
+                                                softWrap = true,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (isOwner) {
+                                                    "Jual ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} • Hak ${LapakViewModel.formatRupiah(prodItem.product.sellerShare)} • Komisi ${LapakViewModel.formatRupiah(prodItem.product.adminProfitPerUnit)}"
+                                                } else {
+                                                    "Harga Jual ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} / ${prodItem.product.unit}"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = "Terjual Hari Ini: ${prodItem.todaySoldCount} ${prodItem.product.unit} • Total Sah: ${prodItem.soldCount} ${prodItem.product.unit}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically
+                                            Surface(
+                                                onClick = { onEditStock(prodItem) },
+                                                color = if (prodItem.currentStock > 0) lapakColors.stockSafeBg else lapakColors.stockEmptyBg,
+                                                shape = RoundedCornerShape(6.dp),
+                                                modifier = Modifier.testTag("edit_seller_stock_${prodItem.product.id}")
                                             ) {
-                                                Text(
-                                                    text = if (prodItem.currentStock > 0) "${prodItem.currentStock} ${prodItem.product.unit}" else "Habis",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (prodItem.currentStock > 0) lapakColors.stockSafeText else lapakColors.stockEmptyText
-                                                )
-                                                Spacer(Modifier.width(3.dp))
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = if (prodItem.currentStock > 0) "${prodItem.currentStock} ${prodItem.product.unit}" else "Habis",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (prodItem.currentStock > 0) lapakColors.stockSafeText else lapakColors.stockEmptyText
+                                                    )
+                                                    Spacer(Modifier.width(3.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Default.Tune,
+                                                        contentDescription = "Edit Stok ${prodItem.product.name}",
+                                                        tint = if (prodItem.currentStock > 0) lapakColors.stockSafeText else lapakColors.stockEmptyText,
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = { onEditProduct(prodItem) },
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .testTag("edit_seller_product_${prodItem.product.id}")
+                                            ) {
                                                 Icon(
-                                                    imageVector = Icons.Default.Tune,
-                                                    contentDescription = "Edit Stok ${prodItem.product.name}",
-                                                    tint = if (prodItem.currentStock > 0) lapakColors.stockSafeText else lapakColors.stockEmptyText,
-                                                    modifier = Modifier.size(12.dp)
+                                                    Icons.Default.Edit,
+                                                    contentDescription = "Edit Produk ${prodItem.product.name}",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onDeleteProduct(prodItem) },
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .testTag("delete_seller_product_${prodItem.product.id}")
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.DeleteOutline,
+                                                    contentDescription = "Hapus Produk ${prodItem.product.name}",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(17.dp)
                                                 )
                                             }
                                         }
-                                        IconButton(
-                                            onClick = { onEditProduct(prodItem) },
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = { onViewSaleHistory(prodItem) },
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                             modifier = Modifier
-                                                .size(36.dp)
-                                                .testTag("edit_seller_product_${prodItem.product.id}")
+                                                .weight(1f)
+                                                .heightIn(min = 36.dp)
+                                                .testTag("inline_sale_history_${prodItem.product.id}")
                                         ) {
-                                            Icon(
-                                                Icons.Default.Edit,
-                                                contentDescription = "Edit Produk ${prodItem.product.name}",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(17.dp)
+                                            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = "Cek Riwayat Transaksi Item",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        IconButton(
-                                            onClick = { onDeleteProduct(prodItem) },
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .testTag("delete_seller_product_${prodItem.product.id}")
-                                        ) {
-                                            Icon(
-                                                Icons.Default.DeleteOutline,
-                                                contentDescription = "Hapus Produk ${prodItem.product.name}",
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(17.dp)
-                                            )
+                                        if (isOwner) {
+                                            OutlinedButton(
+                                                onClick = { onCorrectSoldCount(prodItem) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                modifier = Modifier
+                                                    .heightIn(min = 36.dp)
+                                                    .testTag("inline_correct_sold_${prodItem.product.id}")
+                                            ) {
+                                                Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = "Koreksi Terjual",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.18f),
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
                                 }
                             }
                         }

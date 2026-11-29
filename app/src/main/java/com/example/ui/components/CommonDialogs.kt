@@ -281,6 +281,7 @@ fun SellerPaymentReceiptDialog(
     shopProfile: ShopProfile,
     lang: String,
     soldItems: List<com.example.data.model.SoldItemSummary> = emptyList(),
+    periodLabel: String = "",
     onPrint: () -> Unit,
     onShareWhatsApp: (String) -> Unit,
     onShareGeneral: (String) -> Unit,
@@ -289,9 +290,22 @@ fun SellerPaymentReceiptDialog(
 ) {
     val sdf = SimpleDateFormat("dd MMMM yyyy HH:mm", Locale("id", "ID"))
     val dateStr = sdf.format(Date(payment.paymentDate))
+    val totalSoldRights = remember(soldItems) { soldItems.sumOf { it.totalSellerShare } }
+    val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
+        "TOTAL HAK PERIODE"
+    } else {
+        "TOTAL HAK HARI INI"
+    }
 
-    val receiptText = remember(payment, seller, shopProfile, remainingBalance, soldItems) {
-        ReceiptPrinter.formatSellerPayoutReceiptText(payment, seller, shopProfile, remainingBalance, soldItems)
+    val receiptText = remember(payment, seller, shopProfile, remainingBalance, soldItems, periodLabel) {
+        ReceiptPrinter.formatSellerPayoutReceiptText(
+            payment = payment,
+            seller = seller,
+            shopProfile = shopProfile,
+            remainingBalance = remainingBalance,
+            soldItems = soldItems,
+            periodLabel = periodLabel
+        )
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -383,6 +397,12 @@ fun SellerPaymentReceiptDialog(
                             Text(text = "Tanggal & Waktu", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(text = dateStr, style = MaterialTheme.typography.labelSmall)
                         }
+                        if (periodLabel.isNotBlank()) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(text = "Periode Setoran", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(text = periodLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(text = "Penyetor", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(text = seller.name, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = EmeraldPrimary)
@@ -409,10 +429,10 @@ fun SellerPaymentReceiptDialog(
                             color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
                         )
 
-                        // Sold Items Section
+                        // Sold Items Section (strictly isolated to the settled day / batch)
                         if (soldItems.isNotEmpty()) {
                             Text(
-                                text = "RINCIAN MENU TERJUAL:",
+                                text = "RINCIAN MENU TERJUAL${if (periodLabel.isNotBlank()) " ($periodLabel)" else ""}:",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -451,9 +471,30 @@ fun SellerPaymentReceiptDialog(
                             }
 
                             HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 10.dp),
+                                modifier = Modifier.padding(vertical = 8.dp),
                                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
                             )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = totalRightsTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = LapakViewModel.formatRupiah(totalSoldRights),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = EmeraldDark
+                                )
+                            }
                         }
 
                         // Highlight Amount Paid
@@ -1143,16 +1184,25 @@ fun SellerLeaveDialog(
     )
 }
 
-// 6. CATAT PEMBAYARAN HAK KE PENYETOR
+// 6. CATAT PEMBAYARAN HAK KE PENYETOR (TERISOLASI PER HARI / PERIODE BELUM DIBAYAR)
 @Composable
 fun SellerPaymentDialog(
     sellerDetail: SellerDetailItem,
     lang: String,
     soldItems: List<com.example.data.model.SoldItemSummary> = emptyList(),
-    onConfirm: (Double, String, String) -> Unit,
+    payoutPreview: com.example.data.model.SellerPayoutPreview? = null,
+    selectedScope: com.example.data.model.SellerPayoutScope = com.example.data.model.SellerPayoutScope.TODAY_ONLY,
+    onScopeChange: (com.example.data.model.SellerPayoutScope) -> Unit = {},
+    onConfirm: (Double, String, String, com.example.data.model.SellerPayoutScope) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var amountText by remember { mutableStateOf(sellerDetail.remainingBalance.toInt().toString()) }
+    val activeSoldItems = payoutPreview?.soldItems ?: soldItems
+    val activeScopeTotal = payoutPreview?.totalRightsForScope
+        ?: if (activeSoldItems.isNotEmpty()) activeSoldItems.sumOf { it.totalSellerShare } else sellerDetail.remainingBalance
+
+    var amountText by remember(sellerDetail.seller.id, selectedScope, activeScopeTotal) {
+        mutableStateOf(activeScopeTotal.toLong().toString())
+    }
     var method by remember { mutableStateOf("Tunai") }
     var notes by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1170,21 +1220,94 @@ fun SellerPaymentDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Sisa Hak Belum Dibayar: ${LapakViewModel.formatRupiah(sellerDetail.remainingBalance)}",
+                    text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
+                        "Total Hak Hari Ini (Belum Dibayar): ${LapakViewModel.formatRupiah(activeScopeTotal)}"
+                    } else {
+                        "Total Semua Belum Dibayar: ${LapakViewModel.formatRupiah(activeScopeTotal)}"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (sellerDetail.paymentStatus == "Belum Dibayar") Color(0xFFD32F2F) else Color(0xFFE65100),
+                    color = if (activeScopeTotal > 0.0) Color(0xFFD32F2F) else EmeraldDark,
                     fontWeight = FontWeight.Bold
                 )
 
-                if (soldItems.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Rincian Menu yang Terjual:",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
+                Spacer(Modifier.height(10.dp))
+
+                // Scope Selector: Hanya Hari Ini (Default) vs Semua Belum Dibayar
+                Text(
+                    text = "Periode Transaksi yang Dibayarkan:",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY,
+                        onClick = {
+                            onScopeChange(com.example.data.model.SellerPayoutScope.TODAY_ONLY)
+                            error = null
+                        },
+                        label = {
+                            Text(
+                                text = "Hanya Hari Ini",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("payout_scope_today_only")
                     )
+                    FilterChip(
+                        selected = selectedScope == com.example.data.model.SellerPayoutScope.ALL_UNPAID,
+                        onClick = {
+                            onScopeChange(com.example.data.model.SellerPayoutScope.ALL_UNPAID)
+                            error = null
+                        },
+                        label = {
+                            Text(
+                                text = "Semua Belum Dibayar",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("payout_scope_all_unpaid")
+                    )
+                }
+
+                if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY &&
+                    (payoutPreview?.previousDaysUnpaidTotal ?: 0.0) > 0.0
+                ) {
                     Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = Color(0xFFFFF3E0),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Info: Masih ada tunggakan hari sebelumnya sebesar ${LapakViewModel.formatRupiah(payoutPreview!!.previousDaysUnpaidTotal)}. Pilih 'Semua Belum Dibayar' untuk melunasi sekaligus.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFE65100),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Rincian Menu Terjual (${payoutPreview?.periodLabel ?: "Hari Ini"}):",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(4.dp))
+                if (activeSoldItems.isNotEmpty()) {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = EmeraldContainer.copy(alpha = 0.45f)),
                         shape = RoundedCornerShape(8.dp),
@@ -1194,7 +1317,7 @@ fun SellerPaymentDialog(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            soldItems.forEach { item ->
+                            activeSoldItems.forEach { item ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1217,7 +1340,50 @@ fun SellerPaymentDialog(
                                     )
                                 }
                             }
+                            HorizontalDivider(
+                                color = EmeraldDark.copy(alpha = 0.2f),
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
+                                        "TOTAL HAK HARI INI"
+                                    } else {
+                                        "TOTAL HAK PERIODE"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = EmeraldDark
+                                )
+                                Text(
+                                    text = LapakViewModel.formatRupiah(activeScopeTotal),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = EmeraldDark
+                                )
+                            }
                         }
+                    }
+                } else {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
+                                "Tidak ada transaksi belum dibayar untuk hari ini (semua sudah lunas atau belum ada penjualan hari ini)."
+                            } else {
+                                "Seluruh transaksi penyetor ini sudah berstatus lunas."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp)
+                        )
                     }
                 }
 
@@ -1230,7 +1396,9 @@ fun SellerPaymentDialog(
                         error = null
                     },
                     label = { Text("Jumlah Pembayaran (Rp)") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("payout_amount_input"),
                     isError = error != null
                 )
                 if (error != null) {
@@ -1253,7 +1421,7 @@ fun SellerPaymentDialog(
                     value = notes,
                     onValueChange = { notes = it },
                     label = { Text("Catatan / Keterangan Pembayaran") },
-                    placeholder = { Text("Misal: Payout mingguan 1-7 Nov") },
+                    placeholder = { Text("Misal: Setoran harian hari ini") },
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -1270,7 +1438,7 @@ fun SellerPaymentDialog(
                         Icon(Icons.Default.Print, contentDescription = null, tint = EmeraldDark, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Struk bukti pembayaran dapat langsung dicetak (Print) dan dibagikan (Share) ke WhatsApp setelah disimpan.",
+                            text = "Transaksi yang masuk nota ini otomatis ditandai LUNAS sehingga tidak tercampur di nota pembayaran hari berikutnya.",
                             style = MaterialTheme.typography.labelSmall,
                             color = EmeraldDark
                         )
@@ -1285,10 +1453,11 @@ fun SellerPaymentDialog(
                     if (amt <= 0) {
                         error = "Masukkan jumlah pembayaran yang valid"
                     } else {
-                        onConfirm(amt, notes, method)
+                        onConfirm(amt, notes, method, selectedScope)
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary)
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                modifier = Modifier.testTag("payout_confirm_btn")
             ) {
                 Text("Simpan Pembayaran")
             }
@@ -2268,6 +2437,8 @@ fun SellerStockDetailDialog(
     onEditStock: ((ProductDetailItem) -> Unit)? = null,
     onEditProduct: ((ProductDetailItem) -> Unit)? = null,
     onDeleteProduct: ((ProductDetailItem) -> Unit)? = null,
+    onViewSaleHistory: ((ProductDetailItem) -> Unit)? = null,
+    onCorrectSoldCount: ((ProductDetailItem) -> Unit)? = null,
     onAddProduct: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -2430,97 +2601,159 @@ fun SellerStockDetailDialog(
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(12.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                        Text(
-                                            text = prodItem.product.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = "Harga Jual: ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} / ${prodItem.product.unit}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        if (isOwner) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                             Text(
-                                                text = "Hak Penyetor: ${LapakViewModel.formatRupiah(prodItem.product.sellerShare)} | Laba: ${LapakViewModel.formatRupiah(prodItem.product.adminProfitPerUnit)}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = TealSecondary,
-                                                fontWeight = FontWeight.SemiBold
+                                                text = prodItem.product.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
                                             )
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "Harga Jual: ${LapakViewModel.formatRupiah(prodItem.product.sellingPrice)} / ${prodItem.product.unit}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (isOwner) {
+                                                Text(
+                                                    text = "Hak Penyetor: ${LapakViewModel.formatRupiah(prodItem.product.sellerShare)} | Laba: ${LapakViewModel.formatRupiah(prodItem.product.adminProfitPerUnit)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TealSecondary,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "Terjual Hari Ini: ${prodItem.todaySoldCount} ${prodItem.product.unit} • Total: ${prodItem.soldCount} ${prodItem.product.unit}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = EmeraldDark
+                                            )
+                                        }
+
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            // Stock pill badge (clickable to edit/correct stock)
+                                            Surface(
+                                                color = if (prodItem.currentStock > 0) EmeraldContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(8.dp),
+                                                border = androidx.compose.foundation.BorderStroke(
+                                                    1.dp,
+                                                    if (prodItem.currentStock > 0) EmeraldLight.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                                                ),
+                                                modifier = Modifier
+                                                    .then(
+                                                        if (onEditStock != null) {
+                                                            Modifier
+                                                                .clickable { onEditStock(prodItem) }
+                                                                .testTag("seller_detail_edit_stock_${prodItem.product.id}")
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    )
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    Text(
+                                                        text = if (prodItem.currentStock > 0) "${prodItem.currentStock}" else "0",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (prodItem.currentStock > 0) EmeraldDark else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    Text(
+                                                        text = if (onEditStock != null) "Ubah" else if (prodItem.currentStock > 0) prodItem.product.unit else "Habis",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (prodItem.currentStock > 0) EmeraldDark else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                            if (onEditProduct != null) {
+                                                IconButton(
+                                                    onClick = { onEditProduct(prodItem) },
+                                                    modifier = Modifier.size(36.dp).testTag("seller_detail_edit_product_${prodItem.product.id}")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Edit,
+                                                        contentDescription = "Edit Produk ${prodItem.product.name}",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (onDeleteProduct != null) {
+                                                IconButton(
+                                                    onClick = { onDeleteProduct(prodItem) },
+                                                    modifier = Modifier.size(36.dp).testTag("seller_detail_delete_product_${prodItem.product.id}")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.DeleteOutline,
+                                                        contentDescription = "Hapus Produk ${prodItem.product.name}",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        // Stock pill badge (clickable to edit/correct stock)
-                                        Surface(
-                                            color = if (prodItem.currentStock > 0) EmeraldContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                            shape = RoundedCornerShape(8.dp),
-                                            border = androidx.compose.foundation.BorderStroke(
-                                                1.dp,
-                                                if (prodItem.currentStock > 0) EmeraldLight.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                                            ),
-                                            modifier = Modifier
-                                                .then(
-                                                    if (onEditStock != null) {
-                                                        Modifier
-                                                            .clickable { onEditStock(prodItem) }
-                                                            .testTag("seller_detail_edit_stock_${prodItem.product.id}")
-                                                    } else {
-                                                        Modifier
-                                                    }
-                                                )
+                                    if (onViewSaleHistory != null || (isOwner && onCorrectSoldCount != null)) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Column(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                                horizontalAlignment = Alignment.CenterHorizontally
-                                            ) {
-                                                Text(
-                                                    text = if (prodItem.currentStock > 0) "${prodItem.currentStock}" else "0",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (prodItem.currentStock > 0) EmeraldDark else MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                Text(
-                                                    text = if (onEditStock != null) "Ubah" else if (prodItem.currentStock > 0) prodItem.product.unit else "Habis",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = if (prodItem.currentStock > 0) EmeraldDark else MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
+                                            if (onViewSaleHistory != null) {
+                                                FilledTonalButton(
+                                                    onClick = { onViewSaleHistory(prodItem) },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 40.dp)
+                                                        .testTag("seller_detail_history_${prodItem.product.id}")
+                                                ) {
+                                                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = "Cek Riwayat Transaksi",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
                                             }
-                                        }
-                                        if (onEditProduct != null) {
-                                            IconButton(
-                                                onClick = { onEditProduct(prodItem) },
-                                                modifier = Modifier.size(36.dp).testTag("seller_detail_edit_product_${prodItem.product.id}")
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Edit,
-                                                    contentDescription = "Edit Produk ${prodItem.product.name}",
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                        if (onDeleteProduct != null) {
-                                            IconButton(
-                                                onClick = { onDeleteProduct(prodItem) },
-                                                modifier = Modifier.size(36.dp).testTag("seller_detail_delete_product_${prodItem.product.id}")
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.DeleteOutline,
-                                                    contentDescription = "Hapus Produk ${prodItem.product.name}",
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                            if (isOwner && onCorrectSoldCount != null) {
+                                                OutlinedButton(
+                                                    onClick = { onCorrectSoldCount(prodItem) },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 40.dp)
+                                                        .testTag("seller_detail_correct_sold_${prodItem.product.id}")
+                                                ) {
+                                                    Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = "Koreksi Terjual",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
                                             }
                                         }
                                     }

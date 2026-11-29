@@ -269,13 +269,20 @@ object BluetoothThermalPrinter {
         shopProfile: ShopProfile,
         remainingBalance: Double,
         soldItems: List<SoldItemSummary> = emptyList(),
-        paperSize: String = PrinterPaperSize.MM_58
+        paperSize: String = PrinterPaperSize.MM_58,
+        periodLabel: String = ""
     ): String {
         val w = PrinterPaperSize.columnsFor(paperSize)
         val dash = "-".repeat(w)
         val eq = "=".repeat(w)
         val sdf = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
         val dateStr = sdf.format(Date(payment.paymentDate))
+        val totalSoldRights = soldItems.sumOf { it.totalSellerShare }
+        val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
+            "TOTAL HAK PERIODE"
+        } else {
+            "TOTAL HAK HARI INI"
+        }
 
         return buildString {
             appendLine(centerText(shopProfile.shopName.uppercase(Locale.getDefault()), w))
@@ -283,6 +290,9 @@ object BluetoothThermalPrinter {
             appendLine(eq)
             appendLine(twoColumns("No", "PAY-${payment.id}", w))
             appendLine(twoColumns("Waktu", dateStr, w))
+            if (periodLabel.isNotBlank()) {
+                appendLine(wrapLine("Periode: $periodLabel", w))
+            }
             appendLine(twoColumns("Penyetor", seller.name, w))
             appendLine(twoColumns("Metode", payment.paymentMethod, w))
             if (payment.notes.isNotBlank()) {
@@ -290,7 +300,7 @@ object BluetoothThermalPrinter {
             }
             if (soldItems.isNotEmpty()) {
                 appendLine(dash)
-                appendLine("RINCIAN TERJUAL:")
+                appendLine("RINCIAN MENU TERJUAL:")
                 soldItems.forEach { item ->
                     appendLine(wrapLine(item.productName, w))
                     appendLine(
@@ -301,10 +311,16 @@ object BluetoothThermalPrinter {
                         )
                     )
                 }
+                appendLine(dash)
+                appendLine(twoColumns(totalRightsTitle, LapakViewModel.formatRupiah(totalSoldRights), w))
+            } else {
+                appendLine(dash)
             }
-            appendLine(dash)
-            appendLine(twoColumns("DIBAYAR", LapakViewModel.formatRupiah(payment.amount), w))
+            appendLine(twoColumns("DIBAYARKAN", LapakViewModel.formatRupiah(payment.amount), w))
             appendLine(twoColumns("SISA HAK", LapakViewModel.formatRupiah(remainingBalance), w))
+            if (remainingBalance <= 0.0) {
+                appendLine(twoColumns("STATUS", "LUNAS", w))
+            }
             appendLine(eq)
             appendLine(centerText("Terima kasih atas kerja samanya", w))
         }
