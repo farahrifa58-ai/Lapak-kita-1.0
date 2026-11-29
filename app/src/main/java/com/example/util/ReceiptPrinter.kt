@@ -161,14 +161,17 @@ object ReceiptPrinter {
         periodLabel: String = ""
     ): String {
         val sdf = SimpleDateFormat("dd MMMM yyyy HH:mm", Locale("id", "ID"))
-        val dateStr = sdf.format(Date(payment.paymentDate))
+        val payDateStr = sdf.format(Date(payment.paymentDate))
+        val effectiveSalesDate = periodLabel.ifBlank {
+            SimpleDateFormat("dd MMMM yyyy", Locale("id", "ID")).format(Date(payment.paymentDate))
+        }
         val maxWidth = htmlMaxWidthPx(paperSize)
         val baseFont = htmlBaseFontPx(paperSize)
         val totalSoldRights = soldItems.sumOf { it.totalSellerShare }
-        val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
-            "TOTAL HAK PERIODE"
-        } else {
-            "TOTAL HAK HARI INI"
+        val totalRightsTitle = when {
+            effectiveSalesDate.startsWith("Semua", ignoreCase = true) -> "TOTAL HAK PERIODE"
+            effectiveSalesDate.contains("Hari Ini", ignoreCase = true) -> "TOTAL HAK HARI INI"
+            else -> "TOTAL HAK PENJUALAN"
         }
 
         val soldItemsHtml = StringBuilder()
@@ -235,8 +238,8 @@ object ReceiptPrinter {
 
                 <div class="divider"></div>
 
-                <div class="row"><span>Waktu Pembayaran</span><span>$dateStr</span></div>
-                ${if (periodLabel.isNotBlank()) "<div class='row'><span>Periode Setoran</span><span class='bold'>$periodLabel</span></div>" else ""}
+                <div class="row"><span>Tgl. Bayar</span><span>$payDateStr</span></div>
+                <div class="row"><span>Hasil Jualan</span><span class="bold">$effectiveSalesDate</span></div>
                 <div class="row"><span>Nama Penyetor</span><span class="bold">${seller.name}</span></div>
                 ${if (seller.whatsappNumber.isNotEmpty()) "<div class='row'><span>No. WhatsApp</span><span>${seller.whatsappNumber}</span></div>" else ""}
                 <div class="row"><span>Metode Payout</span><span class="bold">${payment.paymentMethod}</span></div>
@@ -244,7 +247,7 @@ object ReceiptPrinter {
 
                 <div class="divider"></div>
 
-                <div style="font-weight: bold; margin-bottom: 4px; font-size: 11px;">RINCIAN MENU TERJUAL${if (periodLabel.isNotBlank()) " ($periodLabel)" else ""}:</div>
+                <div style="font-weight: bold; margin-bottom: 4px; font-size: 11px;">RINCIAN MENU TERJUAL ($effectiveSalesDate):</div>
                 <table>
                     $soldItemsHtml
                 </table>
@@ -296,12 +299,15 @@ object ReceiptPrinter {
         periodLabel: String = ""
     ): String {
         val sdf = SimpleDateFormat("dd MMMM yyyy HH:mm", Locale("id", "ID"))
-        val dateStr = sdf.format(Date(payment.paymentDate))
+        val payDateStr = sdf.format(Date(payment.paymentDate))
+        val effectiveSalesDate = periodLabel.ifBlank {
+            SimpleDateFormat("dd MMMM yyyy", Locale("id", "ID")).format(Date(payment.paymentDate))
+        }
         val totalSoldRights = soldItems.sumOf { it.totalSellerShare }
-        val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
-            "TOTAL HAK PERIODE "
-        } else {
-            "TOTAL HAK HARI INI"
+        val totalRightsTitle = when {
+            effectiveSalesDate.startsWith("Semua", ignoreCase = true) -> "TOTAL HAK PERIODE  "
+            effectiveSalesDate.contains("Hari Ini", ignoreCase = true) -> "TOTAL HAK HARI INI "
+            else -> "TOTAL HAK PENJUALAN"
         }
 
         val sb = StringBuilder()
@@ -309,18 +315,16 @@ object ReceiptPrinter {
         sb.append("BUKTI PEMBAYARAN HAK PENYETOR\n")
         sb.append("${shopProfile.shopName.uppercase()}\n")
         sb.append("================================\n")
-        sb.append("No. Bukti : PAY-${payment.id}-${payment.paymentDate % 10000}\n")
-        sb.append("Tanggal   : $dateStr\n")
-        if (periodLabel.isNotBlank()) {
-            sb.append("Periode   : $periodLabel\n")
-        }
-        sb.append("Penyetor  : ${seller.name}\n")
+        sb.append("No. Bukti    : PAY-${payment.id}-${payment.paymentDate % 10000}\n")
+        sb.append("Tgl. Bayar   : $payDateStr\n")
+        sb.append("Hasil Jualan : $effectiveSalesDate\n")
+        sb.append("Penyetor     : ${seller.name}\n")
         if (seller.whatsappNumber.isNotEmpty()) {
-            sb.append("No. WA    : ${seller.whatsappNumber}\n")
+            sb.append("No. WA       : ${seller.whatsappNumber}\n")
         }
-        sb.append("Metode    : ${payment.paymentMethod}\n")
+        sb.append("Metode       : ${payment.paymentMethod}\n")
         if (payment.notes.isNotEmpty()) {
-            sb.append("Catatan   : ${payment.notes}\n")
+            sb.append("Catatan      : ${payment.notes}\n")
         }
 
         if (soldItems.isNotEmpty()) {
@@ -330,7 +334,7 @@ object ReceiptPrinter {
                 sb.append("• ${item.productName}: ${item.quantity} ${item.unit} x ${LapakViewModel.formatRupiah(item.sellerSharePerUnit)} = ${LapakViewModel.formatRupiah(item.totalSellerShare)}\n")
             }
             sb.append("--------------------------------\n")
-            sb.append("$totalRightsTitle : ${LapakViewModel.formatRupiah(totalSoldRights)}\n")
+            sb.append("$totalRightsTitle: ${LapakViewModel.formatRupiah(totalSoldRights)}\n")
         } else {
             sb.append("--------------------------------\n")
         }

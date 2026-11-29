@@ -66,12 +66,19 @@ fun DashboardScreen(
     var payoutScope by remember(paymentTargetSeller?.seller?.id) {
         mutableStateOf(SellerPayoutScope.TODAY_ONLY)
     }
+    var payoutSelectedDateMillis by remember(paymentTargetSeller?.seller?.id) {
+        mutableStateOf<Long?>(null)
+    }
     var payoutPreview by remember { mutableStateOf<SellerPayoutPreview?>(null) }
 
-    LaunchedEffect(paymentTargetSeller, payoutScope) {
+    LaunchedEffect(paymentTargetSeller, payoutScope, payoutSelectedDateMillis) {
         val target = paymentTargetSeller
         payoutPreview = if (target != null) {
-            viewModel.getSellerPayoutPreview(target.seller.id, payoutScope)
+            viewModel.getSellerPayoutPreview(
+                sellerId = target.seller.id,
+                scope = payoutScope,
+                selectedDateMillis = payoutSelectedDateMillis
+            )
         } else {
             null
         }
@@ -724,14 +731,17 @@ fun DashboardScreen(
             soldItems = payoutPreview?.soldItems.orEmpty(),
             payoutPreview = payoutPreview,
             selectedScope = payoutScope,
+            selectedDateMillis = payoutSelectedDateMillis,
             onScopeChange = { payoutScope = it },
-            onConfirm = { amount, notes, method, scopeSelected ->
+            onSpecificDateSelected = { payoutSelectedDateMillis = it },
+            onConfirm = { amount, notes, method, scopeSelected, pickedDateMillis ->
                 viewModel.recordSellerPayment(
                     sellerId = sellerDetail.seller.id,
                     amount = amount,
                     notes = notes,
                     method = method,
-                    scope = scopeSelected
+                    scope = scopeSelected,
+                    selectedDateMillis = pickedDateMillis
                 ) {
                     paymentTargetSeller = null
                     Toast.makeText(

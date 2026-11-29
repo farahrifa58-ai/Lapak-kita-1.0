@@ -289,12 +289,15 @@ fun SellerPaymentReceiptDialog(
     onDismiss: () -> Unit
 ) {
     val sdf = SimpleDateFormat("dd MMMM yyyy HH:mm", Locale("id", "ID"))
-    val dateStr = sdf.format(Date(payment.paymentDate))
+    val payDateStr = sdf.format(Date(payment.paymentDate))
+    val effectiveSalesDate = periodLabel.ifBlank {
+        SimpleDateFormat("dd MMMM yyyy", Locale("id", "ID")).format(Date(payment.paymentDate))
+    }
     val totalSoldRights = remember(soldItems) { soldItems.sumOf { it.totalSellerShare } }
-    val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
-        "TOTAL HAK PERIODE"
-    } else {
-        "TOTAL HAK HARI INI"
+    val totalRightsTitle = when {
+        effectiveSalesDate.startsWith("Semua", ignoreCase = true) -> "TOTAL HAK PERIODE"
+        effectiveSalesDate.contains("Hari Ini", ignoreCase = true) -> "TOTAL HAK HARI INI"
+        else -> "TOTAL HAK PENJUALAN"
     }
 
     val receiptText = remember(payment, seller, shopProfile, remainingBalance, soldItems, periodLabel) {
@@ -394,14 +397,17 @@ fun SellerPaymentReceiptDialog(
                         )
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(text = "Tanggal & Waktu", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(text = dateStr, style = MaterialTheme.typography.labelSmall)
+                            Text(text = "Tgl. Bayar", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(text = payDateStr, style = MaterialTheme.typography.labelSmall)
                         }
-                        if (periodLabel.isNotBlank()) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(text = "Periode Setoran", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(text = periodLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                            }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(text = "Hasil Jualan", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = effectiveSalesDate,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(text = "Penyetor", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -432,7 +438,7 @@ fun SellerPaymentReceiptDialog(
                         // Sold Items Section (strictly isolated to the settled day / batch)
                         if (soldItems.isNotEmpty()) {
                             Text(
-                                text = "RINCIAN MENU TERJUAL${if (periodLabel.isNotBlank()) " ($periodLabel)" else ""}:",
+                                text = "RINCIAN MENU TERJUAL ($effectiveSalesDate):",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -1184,7 +1190,8 @@ fun SellerLeaveDialog(
     )
 }
 
-// 6. CATAT PEMBAYARAN HAK KE PENYETOR (TERISOLASI PER HARI / PERIODE BELUM DIBAYAR)
+// 6. CATAT PEMBAYARAN HAK KE PENYETOR (PEMILIH TANGGAL PENJUALAN: HARI INI / KEMARIN / KALENDER / SEMUA BELUM DIBAYAR)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SellerPaymentDialog(
     sellerDetail: SellerDetailItem,
@@ -1192,20 +1199,77 @@ fun SellerPaymentDialog(
     soldItems: List<com.example.data.model.SoldItemSummary> = emptyList(),
     payoutPreview: com.example.data.model.SellerPayoutPreview? = null,
     selectedScope: com.example.data.model.SellerPayoutScope = com.example.data.model.SellerPayoutScope.TODAY_ONLY,
+    selectedDateMillis: Long? = null,
     onScopeChange: (com.example.data.model.SellerPayoutScope) -> Unit = {},
-    onConfirm: (Double, String, String, com.example.data.model.SellerPayoutScope) -> Unit,
+    onSpecificDateSelected: (Long) -> Unit = {},
+    onConfirm: (Double, String, String, com.example.data.model.SellerPayoutScope, Long?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val activeSoldItems = payoutPreview?.soldItems ?: soldItems
     val activeScopeTotal = payoutPreview?.totalRightsForScope
         ?: if (activeSoldItems.isNotEmpty()) activeSoldItems.sumOf { it.totalSellerShare } else sellerDetail.remainingBalance
 
-    var amountText by remember(sellerDetail.seller.id, selectedScope, activeScopeTotal) {
+    var amountText by remember(sellerDetail.seller.id, selectedScope, selectedDateMillis, activeScopeTotal) {
         mutableStateOf(activeScopeTotal.toLong().toString())
     }
     var method by remember { mutableStateOf("Tunai") }
     var notes by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
+
+    val selectedDateDisplay = remember(selectedDateMillis, payoutPreview) {
+        if (selectedScope == SellerPayoutScope.SPECIFIC_DATE && selectedDateMillis != null) {
+            DailyClosingHelper.formatDisplayDate(DailyClosingHelper.dateStringFromMillis(selectedDateMillis))
+        } else {
+            "Pilih Tanggal"
+        }
+    }
+
+    val totalRightsTitle = when (selectedScope) {
+        SellerPayoutScope.TODAY_ONLY -> "TOTAL HAK HARI INI"
+        SellerPayoutScope.YESTERDAY_ONLY -> "TOTAL HAK KEMARIN"
+        SellerPayoutScope.SPECIFIC_DATE -> "TOTAL HAK PENJUALAN"
+        SellerPayoutScope.ALL_UNPAID -> "TOTAL HAK PERIODE"
+    }
+
+    if (showDatePicker) {
+        val initialUtcMillis = remember(selectedDateMillis) {
+            val baseStr = if (selectedDateMillis != null) {
+                DailyClosingHelper.dateStringFromMillis(selectedDateMillis)
+            } else {
+                DailyClosingHelper.yesterdayDateString()
+            }
+            DailyClosingHelper.wibDateStringToUtcPickerMillis(baseStr)
+        }
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val pickedUtc = datePickerState.selectedDateMillis
+                        if (pickedUtc != null) {
+                            val wibDateStr = DailyClosingHelper.utcPickerMillisToWibDateString(pickedUtc)
+                            val wibStartMillis = DailyClosingHelper.dayBoundsWib(wibDateStr).first
+                            onSpecificDateSelected(wibStartMillis)
+                            onScopeChange(SellerPayoutScope.SPECIFIC_DATE)
+                            error = null
+                        }
+                        showDatePicker = false
+                    }
+                ) {
+                    Text("Pilih Tanggal", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text("Batal")
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1220,11 +1284,13 @@ fun SellerPaymentDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
-                        "Total Hak Hari Ini (Belum Dibayar): ${LapakViewModel.formatRupiah(activeScopeTotal)}"
-                    } else {
-                        "Total Semua Belum Dibayar: ${LapakViewModel.formatRupiah(activeScopeTotal)}"
-                    },
+                    text = "Hasil Jualan: ${payoutPreview?.salesDateLabel ?: "Hari Ini"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Tagihan Belum Dibayar: ${LapakViewModel.formatRupiah(activeScopeTotal)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (activeScopeTotal > 0.0) Color(0xFFD32F2F) else EmeraldDark,
                     fontWeight = FontWeight.Bold
@@ -1232,44 +1298,94 @@ fun SellerPaymentDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Scope Selector: Hanya Hari Ini (Default) vs Semua Belum Dibayar
+                // 4-Option Sales Date Picker
                 Text(
-                    text = "Periode Transaksi yang Dibayarkan:",
+                    text = "Tanggal Penjualan yang Dibayarkan:",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilterChip(
-                        selected = selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY,
+                        selected = selectedScope == SellerPayoutScope.TODAY_ONLY,
                         onClick = {
-                            onScopeChange(com.example.data.model.SellerPayoutScope.TODAY_ONLY)
+                            onScopeChange(SellerPayoutScope.TODAY_ONLY)
                             error = null
                         },
                         label = {
                             Text(
-                                text = "Hanya Hari Ini",
+                                text = "Hari Ini",
                                 style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("payout_scope_today_only")
                     )
+                    val yesterdayHasUnpaid = (payoutPreview?.yesterdayUnpaidTotal ?: 0.0) > 0.0
                     FilterChip(
-                        selected = selectedScope == com.example.data.model.SellerPayoutScope.ALL_UNPAID,
+                        selected = selectedScope == SellerPayoutScope.YESTERDAY_ONLY,
                         onClick = {
-                            onScopeChange(com.example.data.model.SellerPayoutScope.ALL_UNPAID)
+                            onScopeChange(SellerPayoutScope.YESTERDAY_ONLY)
                             error = null
                         },
                         label = {
                             Text(
-                                text = "Semua Belum Dibayar",
+                                text = if (yesterdayHasUnpaid) "Kemarin •" else "Kemarin",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (yesterdayHasUnpaid) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("payout_scope_yesterday_only")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedScope == SellerPayoutScope.SPECIFIC_DATE,
+                        onClick = { showDatePicker = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.CalendarMonth,
+                                contentDescription = "Pilih Tanggal Kalender",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = selectedDateDisplay,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("payout_scope_specific_date")
+                    )
+                    FilterChip(
+                        selected = selectedScope == SellerPayoutScope.ALL_UNPAID,
+                        onClick = {
+                            onScopeChange(SellerPayoutScope.ALL_UNPAID)
+                            error = null
+                        },
+                        label = {
+                            Text(
+                                text = "Semua Belum Bayar",
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -1281,7 +1397,28 @@ fun SellerPaymentDialog(
                     )
                 }
 
-                if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY &&
+                if (selectedScope == SellerPayoutScope.TODAY_ONLY &&
+                    (payoutPreview?.yesterdayUnpaidTotal ?: 0.0) > 0.0
+                ) {
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = Color(0xFFFFF3E0),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onScopeChange(SellerPayoutScope.YESTERDAY_ONLY)
+                                error = null
+                            }
+                    ) {
+                        Text(
+                            text = "Terdeteksi setoran Kemarin (${payoutPreview!!.yesterdayDateLabel}) belum dibayar: ${LapakViewModel.formatRupiah(payoutPreview.yesterdayUnpaidTotal)}. Ketuk untuk bayar hasil jualan kemarin.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFE65100),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                } else if (selectedScope == SellerPayoutScope.TODAY_ONLY &&
                     (payoutPreview?.previousDaysUnpaidTotal ?: 0.0) > 0.0
                 ) {
                     Spacer(Modifier.height(4.dp))
@@ -1291,7 +1428,7 @@ fun SellerPaymentDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Info: Masih ada tunggakan hari sebelumnya sebesar ${LapakViewModel.formatRupiah(payoutPreview!!.previousDaysUnpaidTotal)}. Pilih 'Semua Belum Dibayar' untuk melunasi sekaligus.",
+                            text = "Info: Masih ada tunggakan hari sebelumnya sebesar ${LapakViewModel.formatRupiah(payoutPreview!!.previousDaysUnpaidTotal)}. Pilih tanggal kalender atau 'Semua Belum Bayar'.",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFE65100),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1301,7 +1438,7 @@ fun SellerPaymentDialog(
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Rincian Menu Terjual (${payoutPreview?.periodLabel ?: "Hari Ini"}):",
+                    text = "Rincian Menu Terjual (${payoutPreview?.salesDateLabel ?: "Hari Ini"}):",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -1350,11 +1487,7 @@ fun SellerPaymentDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
-                                        "TOTAL HAK HARI INI"
-                                    } else {
-                                        "TOTAL HAK PERIODE"
-                                    },
+                                    text = totalRightsTitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = EmeraldDark
@@ -1375,10 +1508,11 @@ fun SellerPaymentDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (selectedScope == com.example.data.model.SellerPayoutScope.TODAY_ONLY) {
-                                "Tidak ada transaksi belum dibayar untuk hari ini (semua sudah lunas atau belum ada penjualan hari ini)."
-                            } else {
-                                "Seluruh transaksi penyetor ini sudah berstatus lunas."
+                            text = when (selectedScope) {
+                                SellerPayoutScope.TODAY_ONLY -> "Tidak ada transaksi belum dibayar untuk hari ini (semua sudah lunas atau belum ada penjualan hari ini)."
+                                SellerPayoutScope.YESTERDAY_ONLY -> "Tidak ada transaksi belum dibayar untuk penjualan kemarin."
+                                SellerPayoutScope.SPECIFIC_DATE -> "Tidak ada transaksi belum dibayar pada tanggal yang dipilih."
+                                SellerPayoutScope.ALL_UNPAID -> "Seluruh transaksi penyetor ini sudah berstatus lunas."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1421,7 +1555,7 @@ fun SellerPaymentDialog(
                     value = notes,
                     onValueChange = { notes = it },
                     label = { Text("Catatan / Keterangan Pembayaran") },
-                    placeholder = { Text("Misal: Setoran harian hari ini") },
+                    placeholder = { Text("Misal: Setoran hasil jualan kemarin") },
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -1438,7 +1572,7 @@ fun SellerPaymentDialog(
                         Icon(Icons.Default.Print, contentDescription = null, tint = EmeraldDark, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Transaksi yang masuk nota ini otomatis ditandai LUNAS sehingga tidak tercampur di nota pembayaran hari berikutnya.",
+                            text = "Hanya transaksi pada tanggal Hasil Jualan di atas yang ditandai LUNAS setelah disimpan.",
                             style = MaterialTheme.typography.labelSmall,
                             color = EmeraldDark
                         )
@@ -1453,7 +1587,13 @@ fun SellerPaymentDialog(
                     if (amt <= 0) {
                         error = "Masukkan jumlah pembayaran yang valid"
                     } else {
-                        onConfirm(amt, notes, method, selectedScope)
+                        onConfirm(
+                            amt,
+                            notes,
+                            method,
+                            selectedScope,
+                            if (selectedScope == SellerPayoutScope.SPECIFIC_DATE) selectedDateMillis else null
+                        )
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),

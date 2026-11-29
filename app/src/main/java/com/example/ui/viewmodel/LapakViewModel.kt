@@ -783,10 +783,9 @@ class LapakViewModel(
         } else {
             markCloudSyncedNow()
         }
-        if (archive.leftoverMode == AutoClosingLeftoverMode.RESET_ZERO) {
-            delay(150)
-            syncAllVendorsToCloud()
-        }
+        // Always re-sync all active vendors to Portal Web Penyetor so summaryTotalSold & soldCount reset to 0 cleanly
+        delay(150)
+        syncAllVendorsToCloud()
     }
 
     private suspend fun checkAndRunAutoClosingInternal() {
@@ -2166,16 +2165,81 @@ class LapakViewModel(
 
     suspend fun getSellerPayoutPreview(
         sellerId: Long,
-        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        selectedDateMillis: Long? = null
     ): SellerPayoutPreview {
-        return repository.getSellerUnpaidPayoutPreview(sellerId, scope)
+        return repository.getSellerUnpaidPayoutPreview(
+            sellerId = sellerId,
+            scope = scope,
+            selectedDateMillis = selectedDateMillis
+        )
     }
 
     suspend fun getSoldItemsSummary(
         sellerId: Long,
-        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY
+        scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        selectedDateMillis: Long? = null
     ): List<SoldItemSummary> {
-        return repository.getSellerUnpaidPayoutPreview(sellerId, scope).soldItems
+        return repository.getSellerUnpaidPayoutPreview(sellerId, scope, selectedDateMillis).soldItems
+    }
+
+    suspend fun getSupplierSalesList(
+        sellerId: Long,
+        periodFilter: SupplierSalesPeriodFilter = SupplierSalesPeriodFilter.TODAY,
+        customDateMillis: Long? = null,
+        selectedYear: Int? = null,
+        selectedMonth: Int? = null,
+        statusFilter: SupplierSalesStatusFilter = SupplierSalesStatusFilter.ALL
+    ): SupplierSalesListSnapshot? {
+        return repository.getSupplierSalesList(
+            sellerId = sellerId,
+            periodFilter = periodFilter,
+            customDateMillis = customDateMillis,
+            selectedYear = selectedYear,
+            selectedMonth = selectedMonth,
+            statusFilter = statusFilter
+        )
+    }
+
+    fun markHistoricalUnpaidBeforeTodayAsPaid(
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        if (!isOwner.value) {
+            onDone(false, "Hanya Owner yang dapat menjalankan pemeliharaan data ini.")
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.markHistoricalUnpaidBeforeTodayAsPaid()
+            if (result.markedItemsCount <= 0) {
+                onDone(true, "Tidak ada riwayat lama (sebelum hari ini) yang berstatus belum dibayar.")
+                return@launch
+            }
+            if (canWriteToCloud() && _isOnline.value) {
+                trackBackgroundJob(
+                    viewModelScope.launch(Dispatchers.IO) {
+                        var allSynced = true
+                        for (trxId in result.affectedTransactionIds) {
+                            val trx = repository.getTransactionById(trxId) ?: continue
+                            val items = repository.getItemsForTransactionDirect(trxId)
+                            val trxRes = financialSyncRepository.syncTransactionToFirestore(
+                                transaction = trx,
+                                items = items,
+                                expectedUid = currentUserId
+                            )
+                            if (trxRes.isFailure) allSynced = false
+                        }
+                        if (allSynced) markCloudSyncedNow() else markPendingCloudSync()
+                    }
+                )
+            } else {
+                markPendingCloudSync()
+            }
+            syncAllVendorsToCloud()
+            onDone(
+                true,
+                "Berhasil! ${result.markedItemsCount} item riwayat lama (sebelum hari ini) telah ditandai Sudah Lunas."
+            )
+        }
     }
 
     suspend fun getProductSaleHistory(
@@ -2292,13 +2356,14 @@ class LapakViewModel(
         }
     }
 
-    // Seller Payout Settlements (strictly isolated per day / unpaid batch)
+    // Seller Payout Settlements (strictly isolated per selected sales date / unpaid batch)
     fun recordSellerPayment(
         sellerId: Long,
         amount: Double,
         notes: String,
         method: String,
         scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        selectedDateMillis: Long? = null,
         onDone: (SellerPayment) -> Unit
     ) {
         viewModelScope.launch {
@@ -2307,7 +2372,8 @@ class LapakViewModel(
                 amount = amount,
                 notes = notes,
                 method = method,
-                scope = scope
+                scope = scope,
+                selectedDateMillis = selectedDateMillis
             )
             val savedPayment = batchResult.payment
             val seller = rawSellers.value.firstOrNull { it.id == sellerId }
@@ -2323,7 +2389,7 @@ class LapakViewModel(
                     seller = seller,
                     remainingBalance = newRemaining,
                     soldItems = batchResult.soldItems,
-                    periodLabel = batchResult.periodLabel
+                    periodLabel = batchResult.salesDateLabel
                 )
             }
             if (canWriteToCloud() && _isOnline.value) {

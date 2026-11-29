@@ -240,15 +240,18 @@ class LapakRepository(private val dao: LapakDao) {
     /**
      * Manually archives all remaining stock to daily history and resets every product stock to 0.
      */
-    suspend fun resetAllStocksManually(): StockResetResult = withContext(Dispatchers.IO) {
+    suspend fun resetAllStocksManually(
+        nowMillis: Long = System.currentTimeMillis()
+    ): StockResetResult = withContext(Dispatchers.IO) {
         stockResetMutex.lock()
         try {
             val settings = dao.getAppSettings() ?: AppSettings()
-            val currentCycleId = OperationalCycleHelper.getOperationalCycleDate(settings.autoResetHour)
+            val currentCycleId = OperationalCycleHelper.getOperationalCycleDate(settings.autoResetHour, nowMillis)
             performResetAllStocksLocked(
                 settings = settings,
                 cycleId = currentCycleId,
-                isAutoReset = false
+                isAutoReset = false,
+                nowMillis = nowMillis
             )
         } finally {
             stockResetMutex.unlock()
@@ -258,7 +261,8 @@ class LapakRepository(private val dao: LapakDao) {
     private suspend fun performResetAllStocksLocked(
         settings: AppSettings,
         cycleId: String,
-        isAutoReset: Boolean
+        isAutoReset: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
     ): StockResetResult {
         val activeLots = dao.getAllStockLotsDirect().filter { it.currentQty > 0 }
         val lotsByProduct = activeLots.groupBy { it.productId }
@@ -297,7 +301,12 @@ class LapakRepository(private val dao: LapakDao) {
             totalArchivedQty += sumRemaining
         }
 
-        dao.insertOrUpdateAppSettings(settings.copy(lastStockResetCycleId = cycleId))
+        dao.insertOrUpdateAppSettings(
+            settings.copy(
+                lastStockResetCycleId = cycleId,
+                lastCycleResetAtMillis = maxOf(settings.lastCycleResetAtMillis, nowMillis)
+            )
+        )
         return StockResetResult(
             resetProductsCount = resetProductsCount,
             totalArchivedQty = totalArchivedQty,
@@ -530,7 +539,10 @@ class LapakRepository(private val dao: LapakDao) {
      * Builds an immediately consistent, fresh cloud-sync snapshot directly from Room DAO
      * (never relies on possibly stale Flow emissions or arbitrary delays after a local edit).
      */
-    suspend fun getSellerSyncSnapshotDirect(sellerId: Long): SellerCloudSyncSnapshot? = withContext(Dispatchers.IO) {
+    suspend fun getSellerSyncSnapshotDirect(
+        sellerId: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SellerCloudSyncSnapshot? = withContext(Dispatchers.IO) {
         val rawSeller = dao.getSellerById(sellerId) ?: return@withContext null
         val seller = if (!VendorCodeGenerator.isValidVendorCode(rawSeller.vendorCode) ||
             !VendorCodeGenerator.isValidWriteToken(rawSeller.writeToken)
@@ -547,6 +559,12 @@ class LapakRepository(private val dao: LapakDao) {
             rawSeller
         }
 
+        reconcileLegacyPaidItemsForSeller(seller.id)
+
+        val settings = dao.getAppSettings() ?: AppSettings()
+        val archives = dao.getAllDailyClosingArchivesDirect()
+        val cycleStartMillis = computeCurrentCycleStartMillis(settings, archives, nowMillis)
+
         val sellerProductsRaw = dao.getProductsBySellerDirect(seller.id)
         val allLots = dao.getAllStockLotsDirect()
         val sellerLots = allLots.filter { it.sellerId == seller.id }
@@ -554,7 +572,6 @@ class LapakRepository(private val dao: LapakDao) {
 
         val validTransactions = dao.getAllTransactionsDirect().filter { !it.isCancelled }
         val validTrxTimestampById = validTransactions.associate { it.id to it.timestamp }
-        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(DailyClosingHelper.todayDateString())
 
         val sellerSoldItems = dao.getAllTransactionItemsDirect()
             .filter { it.sellerId == seller.id && it.transactionId in validTrxTimestampById }
@@ -563,8 +580,8 @@ class LapakRepository(private val dao: LapakDao) {
             val activeLots = lotsByProd[prod.id]?.filter { it.currentQty > 0 }.orEmpty()
             val matchingItems = sellerSoldItems.filter { matchesProduct(it, prod) }
             val totalSoldForProd = matchingItems.sumOf { it.quantity }
-            val todaySoldForProd = matchingItems
-                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) in todayStart..todayEnd }
+            val cycleSoldForProd = matchingItems
+                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) >= cycleStartMillis }
                 .sumOf { it.quantity }
             ProductDetailItem(
                 product = prod,
@@ -572,7 +589,7 @@ class LapakRepository(private val dao: LapakDao) {
                 currentStock = activeLots.sumOf { it.currentQty },
                 activeLots = activeLots,
                 soldCount = totalSoldForProd,
-                todaySoldCount = todaySoldForProd
+                todaySoldCount = cycleSoldForProd
             )
         }
 
@@ -580,7 +597,9 @@ class LapakRepository(private val dao: LapakDao) {
             .filter { it.sellerId == seller.id }
 
         val totalStock = sellerLots.sumOf { it.currentQty }
-        val totalSoldQty = sellerSoldItems.sumOf { it.quantity }
+        val cycleSoldQty = sellerSoldItems
+            .filter { (validTrxTimestampById[it.transactionId] ?: 0L) >= cycleStartMillis }
+            .sumOf { it.quantity }
         val totalRights = sellerSoldItems.sumOf { it.totalSellerShare }
         val totalPaid = sellerPayments.sumOf { it.amount }
         val remainingBalance = (totalRights - totalPaid).coerceAtLeast(0.0)
@@ -596,7 +615,7 @@ class LapakRepository(private val dao: LapakDao) {
                 seller = seller,
                 products = sellerProductsRaw,
                 totalStock = totalStock,
-                totalSoldQty = totalSoldQty,
+                totalSoldQty = cycleSoldQty,
                 totalRights = totalRights,
                 totalPaid = totalPaid,
                 remainingBalance = remainingBalance,
@@ -604,13 +623,26 @@ class LapakRepository(private val dao: LapakDao) {
             ),
             sellerProducts = productDetails,
             shopProfile = dao.getShopProfile() ?: ShopProfile(),
-            appSettings = dao.getAppSettings() ?: AppSettings()
+            appSettings = settings
         )
     }
 
     suspend fun getSellerSyncSnapshotByCodeDirect(vendorCode: String): SellerCloudSyncSnapshot? = withContext(Dispatchers.IO) {
         val seller = dao.getSellerByVendorCode(vendorCode.trim().uppercase()) ?: return@withContext null
         getSellerSyncSnapshotDirect(seller.id)
+    }
+
+    private fun computeCurrentCycleStartMillis(
+        settings: AppSettings,
+        archives: List<DailyClosingArchive>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Long {
+        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+        val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayStr)
+        val todayOrLaterClosedAt = archives
+            .filter { it.closingDate >= todayStr }
+            .maxOfOrNull { it.closedAtMillis } ?: 0L
+        return maxOf(todayStart, todayOrLaterClosedAt, settings.lastCycleResetAtMillis)
     }
 
     private fun matchesProduct(item: TransactionItem, product: Product): Boolean {
@@ -620,20 +652,30 @@ class LapakRepository(private val dao: LapakDao) {
             item.productName.trim().equals(product.name.trim(), ignoreCase = true)
     }
 
+    private val operationalCycleBoundaryFlow: Flow<Pair<AppSettings, List<DailyClosingArchive>>> = combine(
+        dao.getAppSettingsListFlow(),
+        dao.getAllDailyClosingArchivesFlow()
+    ) { settingsList, archives ->
+        (settingsList.firstOrNull() ?: AppSettings()) to archives
+    }
+
     // Combined Products with real-time stock, seller details, and strict transaction-derived soldCount
     val productsWithDetails: Flow<List<ProductDetailItem>> = combine(
-        dao.getAllProductsFlow(),
-        dao.getAllSellersFlow(),
-        dao.getAllStockLotsFlow(),
+        combine(
+            dao.getAllProductsFlow(),
+            dao.getAllSellersFlow(),
+            dao.getAllStockLotsFlow()
+        ) { products, sellers, lots -> Triple(products, sellers, lots) },
         dao.getAllTransactionsFlow(),
-        dao.getAllTransactionItemsFlow()
-    ) { products, sellers, lots, transactions, txItems ->
+        dao.getAllTransactionItemsFlow(),
+        operationalCycleBoundaryFlow
+    ) { (products, sellers, lots), transactions, txItems, (settings, archives) ->
         val sellerMap = sellers.associateBy { it.id }
         val lotMap = lots.groupBy { it.productId }
         val validTrxTimestampById = transactions
             .filter { !it.isCancelled }
             .associate { it.id to it.timestamp }
-        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(DailyClosingHelper.todayDateString())
+        val cycleStartMillis = computeCurrentCycleStartMillis(settings, archives)
 
         val validItemsBySeller = txItems
             .filter { it.transactionId in validTrxTimestampById }
@@ -647,7 +689,7 @@ class LapakRepository(private val dao: LapakDao) {
             val matchingItems = sellerValidItems.filter { matchesProduct(it, product) }
             val soldCount = matchingItems.sumOf { it.quantity }
             val todaySoldCount = matchingItems
-                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) in todayStart..todayEnd }
+                .filter { (validTrxTimestampById[it.transactionId] ?: 0L) >= cycleStartMillis }
                 .sumOf { it.quantity }
             ProductDetailItem(
                 product = product,
@@ -1105,55 +1147,88 @@ data class FinancialData(
     }
 
     /**
-     * Returns an isolated preview of unpaid items for [sellerId] scoped strictly to:
-     * - [SellerPayoutScope.TODAY_ONLY] (Default): ONLY today's WIB valid transactions with `isPaidToVendor = false`
+     * Returns an isolated preview of unpaid items for [sellerId] scoped strictly to the selected sales date:
+     * - [SellerPayoutScope.TODAY_ONLY]: ONLY today's WIB valid transactions with `isPaidToVendor = false`
+     * - [SellerPayoutScope.YESTERDAY_ONLY]: ONLY yesterday's (H-1) WIB valid transactions with `isPaidToVendor = false`
+     * - [SellerPayoutScope.SPECIFIC_DATE]: ONLY the chosen calendar date's WIB valid transactions with `isPaidToVendor = false`
      * - [SellerPayoutScope.ALL_UNPAID]: ALL valid transactions with `isPaidToVendor = false`
      * Guarantees 100% nominal match between `soldItems.sumOf { it.totalSellerShare }` and `totalRightsForScope`.
      */
     suspend fun getSellerUnpaidPayoutPreview(
         sellerId: Long,
         scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        selectedDateMillis: Long? = null,
         nowMillis: Long = System.currentTimeMillis()
     ): SellerPayoutPreview = withContext(Dispatchers.IO) {
         reconcileLegacyPaidItemsForSeller(sellerId)
 
         val todayStr = DailyClosingHelper.todayDateString(nowMillis)
         val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(todayStr)
+        val yesterdayStr = DailyClosingHelper.yesterdayDateString(nowMillis)
+        val (yesterdayStart, yesterdayEnd) = DailyClosingHelper.dayBoundsWib(yesterdayStr)
+
+        val specificStr = if (selectedDateMillis != null) {
+            DailyClosingHelper.dateStringFromMillis(selectedDateMillis)
+        } else {
+            yesterdayStr
+        }
+        val (specificStart, specificEnd) = DailyClosingHelper.dayBoundsWib(specificStr)
+
         val todayUnpaid = dao.getUnpaidSoldItemsForSellerInRange(sellerId, todayStart, todayEnd)
+        val yesterdayUnpaid = dao.getUnpaidSoldItemsForSellerInRange(sellerId, yesterdayStart, yesterdayEnd)
         val allUnpaid = dao.getUnpaidSoldItemsForSeller(sellerId)
 
         val selectedRaw = when (scope) {
             SellerPayoutScope.TODAY_ONLY -> todayUnpaid
+            SellerPayoutScope.YESTERDAY_ONLY -> yesterdayUnpaid
+            SellerPayoutScope.SPECIFIC_DATE -> dao.getUnpaidSoldItemsForSellerInRange(sellerId, specificStart, specificEnd)
             SellerPayoutScope.ALL_UNPAID -> allUnpaid
         }
 
         val summarized = summarizeSoldItems(selectedRaw)
         val todayTotal = todayUnpaid.sumOf { it.totalSellerShare }
+        val yesterdayTotal = yesterdayUnpaid.sumOf { it.totalSellerShare }
         val allTotal = allUnpaid.sumOf { it.totalSellerShare }
         val prevDaysTotal = (allTotal - todayTotal).coerceAtLeast(0.0)
         val scopeTotal = summarized.sumOf { it.totalSellerShare }
 
+        val todayDisplay = DailyClosingHelper.formatDisplayDate(todayStr)
+        val yesterdayDisplay = DailyClosingHelper.formatDisplayDate(yesterdayStr)
+        val specificDisplay = DailyClosingHelper.formatDisplayDate(specificStr)
+
         val periodLabel = when (scope) {
-            SellerPayoutScope.TODAY_ONLY -> "Hari Ini (${DailyClosingHelper.formatDisplayDate(todayStr)})"
-            SellerPayoutScope.ALL_UNPAID -> "Semua Belum Dibayar (s.d. ${DailyClosingHelper.formatDisplayDate(todayStr)})"
+            SellerPayoutScope.TODAY_ONLY -> "Hari Ini ($todayDisplay)"
+            SellerPayoutScope.YESTERDAY_ONLY -> "Kemarin ($yesterdayDisplay)"
+            SellerPayoutScope.SPECIFIC_DATE -> specificDisplay
+            SellerPayoutScope.ALL_UNPAID -> "Semua Belum Dibayar (s.d. $todayDisplay)"
+        }
+        val salesDateLabel = when (scope) {
+            SellerPayoutScope.TODAY_ONLY -> "$todayDisplay (Hari Ini)"
+            SellerPayoutScope.YESTERDAY_ONLY -> "$yesterdayDisplay (Kemarin)"
+            SellerPayoutScope.SPECIFIC_DATE -> specificDisplay
+            SellerPayoutScope.ALL_UNPAID -> "Semua Belum Dibayar (s.d. $todayDisplay)"
         }
 
         SellerPayoutPreview(
             scope = scope,
             periodLabel = periodLabel,
+            salesDateLabel = salesDateLabel,
+            selectedDateMillis = if (scope == SellerPayoutScope.SPECIFIC_DATE) specificStart else null,
             soldItems = summarized,
             itemIds = selectedRaw.map { it.id },
             affectedTransactionIds = selectedRaw.map { it.transactionId }.toSet(),
             totalRightsForScope = scopeTotal,
             todayUnpaidTotal = todayTotal,
+            yesterdayUnpaidTotal = yesterdayTotal,
+            yesterdayDateLabel = yesterdayDisplay,
             allUnpaidTotal = allTotal,
             previousDaysUnpaidTotal = prevDaysTotal
         )
     }
 
     /**
-     * Records a seller payout and atomically marks every TransactionItem included in the chosen scope
-     * as `isPaidToVendor = true` with a unique `paymentBatchId` so those items NEVER reappear on future receipts.
+     * Records a seller payout and atomically marks ONLY the TransactionItems belonging to the selected
+     * sales date/scope as `isPaidToVendor = true` with a unique `paymentBatchId`.
      */
     suspend fun recordSellerPaymentWithBatch(
         sellerId: Long,
@@ -1161,9 +1236,15 @@ data class FinancialData(
         notes: String,
         method: String,
         scope: SellerPayoutScope = SellerPayoutScope.TODAY_ONLY,
+        selectedDateMillis: Long? = null,
         nowMillis: Long = System.currentTimeMillis()
     ): SellerPaymentBatchResult = withContext(Dispatchers.IO) {
-        val preview = getSellerUnpaidPayoutPreview(sellerId, scope, nowMillis)
+        val preview = getSellerUnpaidPayoutPreview(
+            sellerId = sellerId,
+            scope = scope,
+            selectedDateMillis = selectedDateMillis,
+            nowMillis = nowMillis
+        )
         val batchId = "BATCH-$sellerId-$nowMillis"
 
         val payment = SellerPayment(
@@ -1181,7 +1262,6 @@ data class FinancialData(
             dao.markTransactionItemsPaid(preview.itemIds, batchId)
         }
 
-        // Compute remaining unpaid balance cleanly after this payout
         val remainingUnpaidFromItems = dao.getUnpaidSoldItemsForSeller(sellerId).sumOf { it.totalSellerShare }
         val scopeShortfall = (preview.totalRightsForScope - amount).coerceAtLeast(0.0)
         val remainingBalance = (remainingUnpaidFromItems + scopeShortfall).coerceAtLeast(0.0)
@@ -1190,13 +1270,14 @@ data class FinancialData(
             payment = savedPayment,
             soldItems = preview.soldItems,
             periodLabel = preview.periodLabel,
+            salesDateLabel = preview.salesDateLabel,
             remainingBalanceAfterPayment = remainingBalance,
             affectedTransactionIds = preview.affectedTransactionIds
         )
     }
 
     /**
-     * Resolves the exact isolated menu items for viewing a saved payout receipt (or unpaid statement)
+     * Resolves the exact isolated menu items and Hasil Jualan date label for viewing a saved payout receipt
      * without ever merging already-paid historical transactions from unrelated days.
      */
     suspend fun getSoldItemsForPaymentReceipt(
@@ -1208,21 +1289,179 @@ data class FinancialData(
 
         if (payment != null && !payment.paymentBatchId.isNullOrBlank()) {
             val batchItems = dao.getSoldItemsByPaymentBatch(sellerId, payment.paymentBatchId)
-            val dateLabel = DailyClosingHelper.formatDisplayDate(
-                DailyClosingHelper.dateStringFromMillis(payment.paymentDate)
-            )
-            return@withContext summarizeSoldItems(batchItems) to "Setoran ($dateLabel)"
+            val trxMap = dao.getAllTransactionsDirect().associateBy { it.id }
+            val distinctDates = batchItems
+                .mapNotNull { trxMap[it.transactionId]?.timestamp }
+                .map { DailyClosingHelper.dateStringFromMillis(it) }
+                .distinct()
+                .sorted()
+            val salesDateLabel = when {
+                distinctDates.size == 1 -> DailyClosingHelper.formatDisplayDate(distinctDates.first())
+                distinctDates.size > 1 -> "${DailyClosingHelper.formatDisplayDate(distinctDates.first())} - ${DailyClosingHelper.formatDisplayDate(distinctDates.last())}"
+                else -> DailyClosingHelper.formatDisplayDate(DailyClosingHelper.dateStringFromMillis(payment.paymentDate))
+            }
+            return@withContext summarizeSoldItems(batchItems) to salesDateLabel
         }
 
         if (payment != null && payment.id > 0L) {
             val payDateStr = DailyClosingHelper.dateStringFromMillis(payment.paymentDate)
             val (start, end) = DailyClosingHelper.dayBoundsWib(payDateStr)
             val sameDayItems = dao.getSoldItemsForSellerInRange(sellerId, start, end)
-            return@withContext summarizeSoldItems(sameDayItems) to "Hari Ini (${DailyClosingHelper.formatDisplayDate(payDateStr)})"
+            return@withContext summarizeSoldItems(sameDayItems) to DailyClosingHelper.formatDisplayDate(payDateStr)
         }
 
-        val todayPreview = getSellerUnpaidPayoutPreview(sellerId, SellerPayoutScope.TODAY_ONLY, nowMillis)
-        todayPreview.soldItems to todayPreview.periodLabel
+        val todayPreview = getSellerUnpaidPayoutPreview(sellerId, SellerPayoutScope.TODAY_ONLY, null, nowMillis)
+        todayPreview.soldItems to todayPreview.salesDateLabel
+    }
+
+    /**
+     * One-click data maintenance tool for upgrading users:
+     * Marks all valid historical unpaid items strictly before today (00:00 WIB) as paid (`isPaidToVendor = true`)
+     * without touching today's live unpaid transactions.
+     */
+    suspend fun markHistoricalUnpaidBeforeTodayAsPaid(
+        nowMillis: Long = System.currentTimeMillis()
+    ): HistoricalPaidCleanupResult = withContext(Dispatchers.IO) {
+        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+        val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayStr)
+        val targetItems = dao.getUnpaidSoldItemsBefore(todayStart)
+        if (targetItems.isEmpty()) {
+            return@withContext HistoricalPaidCleanupResult(
+                markedItemsCount = 0,
+                affectedTransactionIds = emptySet(),
+                affectedSellerIds = emptySet()
+            )
+        }
+        val batchId = "LEGACY-BULK-PAID-$todayStr-$nowMillis"
+        dao.markUnpaidItemsBeforePaid(todayStart, batchId)
+        HistoricalPaidCleanupResult(
+            markedItemsCount = targetItems.size,
+            affectedTransactionIds = targetItems.map { it.transactionId }.toSet(),
+            affectedSellerIds = targetItems.map { it.sellerId }.toSet()
+        )
+    }
+
+    /**
+     * Builds the full chronological sales list ("List Penjualan Supplier") for a single supplier,
+     * filtered by WIB date range and payment status (All / Unpaid / Paid).
+     */
+    suspend fun getSupplierSalesList(
+        sellerId: Long,
+        periodFilter: SupplierSalesPeriodFilter = SupplierSalesPeriodFilter.TODAY,
+        customDateMillis: Long? = null,
+        selectedYear: Int? = null,
+        selectedMonth: Int? = null,
+        statusFilter: SupplierSalesStatusFilter = SupplierSalesStatusFilter.ALL,
+        nowMillis: Long = System.currentTimeMillis()
+    ): SupplierSalesListSnapshot? = withContext(Dispatchers.IO) {
+        val seller = dao.getAllSellersDirect().firstOrNull { it.id == sellerId } ?: return@withContext null
+        reconcileLegacyPaidItemsForSeller(sellerId)
+
+        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+        val (todayStart, todayEnd) = DailyClosingHelper.dayBoundsWib(todayStr)
+        val yesterdayStr = DailyClosingHelper.yesterdayDateString(nowMillis)
+        val (yesterdayStart, yesterdayEnd) = DailyClosingHelper.dayBoundsWib(yesterdayStr)
+
+        val wibCal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Jakarta")).apply {
+            timeInMillis = nowMillis
+        }
+        val effectiveYear = selectedYear ?: wibCal.get(Calendar.YEAR)
+        val effectiveMonth = (selectedMonth ?: (wibCal.get(Calendar.MONTH) + 1)).coerceIn(1, 12)
+
+        val monthNames = arrayOf(
+            "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+        )
+
+        val (rangeStart, rangeEnd, periodLabel) = when (periodFilter) {
+            SupplierSalesPeriodFilter.TODAY -> Triple(
+                todayStart,
+                todayEnd,
+                "Hari Ini (${DailyClosingHelper.formatDisplayDate(todayStr)})"
+            )
+            SupplierSalesPeriodFilter.YESTERDAY -> Triple(
+                yesterdayStart,
+                yesterdayEnd,
+                "Kemarin (${DailyClosingHelper.formatDisplayDate(yesterdayStr)})"
+            )
+            SupplierSalesPeriodFilter.LAST_7_DAYS -> {
+                val startCal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Jakarta")).apply {
+                    timeInMillis = todayStart
+                    add(Calendar.DAY_OF_YEAR, -6)
+                }
+                val startStr = DailyClosingHelper.dateStringFromMillis(startCal.timeInMillis)
+                Triple(
+                    startCal.timeInMillis,
+                    todayEnd,
+                    "7 Hari Terakhir (${DailyClosingHelper.formatDisplayDate(startStr)} - ${DailyClosingHelper.formatDisplayDate(todayStr)})"
+                )
+            }
+            SupplierSalesPeriodFilter.CUSTOM_DATE -> {
+                val dateStr = DailyClosingHelper.dateStringFromMillis(customDateMillis ?: nowMillis)
+                val (s, e) = DailyClosingHelper.dayBoundsWib(dateStr)
+                Triple(s, e, "Tanggal ${DailyClosingHelper.formatDisplayDate(dateStr)}")
+            }
+            SupplierSalesPeriodFilter.CUSTOM_MONTH -> {
+                val (s, e) = DailyClosingHelper.monthBoundsWib(effectiveYear, effectiveMonth)
+                Triple(s, e, "Bulan ${monthNames[effectiveMonth - 1]} $effectiveYear")
+            }
+        }
+
+        val validTrxById = dao.getAllTransactionsDirect()
+            .filter { !it.isCancelled && it.timestamp in rangeStart..rangeEnd }
+            .associateBy { it.id }
+
+        val rawItemsInPeriod = dao.getAllTransactionItemsDirect()
+            .filter { it.sellerId == sellerId && it.transactionId in validTrxById }
+
+        val filteredItems = when (statusFilter) {
+            SupplierSalesStatusFilter.ALL -> rawItemsInPeriod
+            SupplierSalesStatusFilter.UNPAID -> rawItemsInPeriod.filter { !it.isPaidToVendor }
+            SupplierSalesStatusFilter.PAID -> rawItemsInPeriod.filter { it.isPaidToVendor }
+        }
+
+        val entries = filteredItems.mapNotNull { item ->
+            val trx = validTrxById[item.transactionId] ?: return@mapNotNull null
+            SupplierSaleLineItem(
+                transactionId = trx.id,
+                transactionItemId = item.id,
+                transactionNumber = trx.transactionNumber,
+                timestamp = trx.timestamp,
+                productName = item.productName,
+                quantity = item.quantity,
+                unit = item.unit,
+                unitPrice = item.unitPrice,
+                subtotal = item.subtotal,
+                sellerSharePerUnit = item.sellerSharePerUnit,
+                totalSellerShare = item.totalSellerShare,
+                totalAdminProfit = item.totalAdminProfit,
+                paymentMethod = trx.paymentMethod,
+                isPaidToVendor = item.isPaidToVendor,
+                paymentBatchId = item.paymentBatchId
+            )
+        }.sortedWith(compareByDescending<SupplierSaleLineItem> { it.timestamp }.thenByDescending { it.transactionItemId })
+
+        val statusLabel = when (statusFilter) {
+            SupplierSalesStatusFilter.ALL -> "Semua Status"
+            SupplierSalesStatusFilter.UNPAID -> "Belum Dibayar"
+            SupplierSalesStatusFilter.PAID -> "Sudah Lunas"
+        }
+
+        SupplierSalesListSnapshot(
+            seller = seller,
+            periodFilter = periodFilter,
+            statusFilter = statusFilter,
+            periodLabel = periodLabel,
+            statusLabel = statusLabel,
+            totalQtySold = entries.sumOf { it.quantity },
+            totalGrossOmzet = entries.sumOf { it.subtotal },
+            totalCommission = entries.sumOf { it.totalAdminProfit },
+            totalSellerShare = entries.sumOf { it.totalSellerShare },
+            unpaidSellerShare = entries.filter { !it.isPaidToVendor }.sumOf { it.totalSellerShare },
+            paidSellerShare = entries.filter { it.isPaidToVendor }.sumOf { it.totalSellerShare },
+            entries = entries,
+            generatedAtMillis = nowMillis
+        )
     }
 
     /**
@@ -2782,8 +3021,19 @@ data class FinancialData(
             )
             dao.insertOrUpdateDailyClosingArchive(archive)
 
+            val todayWibNow = DailyClosingHelper.todayDateString(nowMillis)
             val updatedLastClosed = if (cleanDate > settings.lastClosedDate) cleanDate else settings.lastClosedDate
-            dao.insertOrUpdateAppSettings(settings.copy(lastClosedDate = updatedLastClosed))
+            val updatedCycleReset = if (cleanDate >= todayWibNow) {
+                maxOf(settings.lastCycleResetAtMillis, nowMillis)
+            } else {
+                settings.lastCycleResetAtMillis
+            }
+            dao.insertOrUpdateAppSettings(
+                settings.copy(
+                    lastClosedDate = updatedLastClosed,
+                    lastCycleResetAtMillis = updatedCycleReset
+                )
+            )
 
             Result.success(archive)
         } finally {

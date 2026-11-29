@@ -516,6 +516,66 @@ object DailyClosingHelper {
         }
         return startCal.timeInMillis to endCal.timeInMillis
     }
+
+    fun yesterdayDateString(nowMillis: Long = System.currentTimeMillis()): String {
+        val cal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            timeInMillis = nowMillis
+            add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = wibTimeZone
+        }
+        return fmt.format(cal.time)
+    }
+
+    fun utcPickerMillisToWibDateString(utcMillis: Long): String {
+        val utcCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            timeInMillis = utcMillis
+        }
+        val y = utcCal.get(java.util.Calendar.YEAR)
+        val m = utcCal.get(java.util.Calendar.MONTH) + 1
+        val d = utcCal.get(java.util.Calendar.DAY_OF_MONTH)
+        return String.format(java.util.Locale.US, "%04d-%02d-%02d", y, m, d)
+    }
+
+    fun wibDateStringToUtcPickerMillis(dateStr: String): Long {
+        val parts = dateStr.split("-")
+        if (parts.size != 3) return System.currentTimeMillis()
+        val y = parts[0].toIntOrNull() ?: return System.currentTimeMillis()
+        val m = (parts[1].toIntOrNull() ?: 1) - 1
+        val d = parts[2].toIntOrNull() ?: 1
+        return java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            set(java.util.Calendar.YEAR, y)
+            set(java.util.Calendar.MONTH, m)
+            set(java.util.Calendar.DAY_OF_MONTH, d)
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    fun monthBoundsWib(year: Int, month1Based: Int): Pair<Long, Long> {
+        val safeMonth = month1Based.coerceIn(1, 12)
+        val startCal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            set(java.util.Calendar.YEAR, year)
+            set(java.util.Calendar.MONTH, safeMonth - 1)
+            set(java.util.Calendar.DAY_OF_MONTH, 1)
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val endCal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            timeInMillis = startCal.timeInMillis
+            set(java.util.Calendar.DAY_OF_MONTH, getActualMaximum(java.util.Calendar.DAY_OF_MONTH))
+            set(java.util.Calendar.HOUR_OF_DAY, 23)
+            set(java.util.Calendar.MINUTE, 59)
+            set(java.util.Calendar.SECOND, 59)
+            set(java.util.Calendar.MILLISECOND, 999)
+        }
+        return startCal.timeInMillis to endCal.timeInMillis
+    }
 }
 
 data class DailyClosingItemRecord(
@@ -586,7 +646,9 @@ data class AppSettings(
     // Kustomisasi Print & Printer Bluetooth
     val printerName: String = "",
     val printerAddress: String = "",
-    val printerPaperSize: String = PrinterPaperSize.MM_58
+    val printerPaperSize: String = PrinterPaperSize.MM_58,
+    // Timestamp terakhir Tutup Buku Harian atau Reset Stok Harian (menjadi batas awal siklus soldCount berjalan)
+    val lastCycleResetAtMillis: Long = 0L
 )
 
 data class SoldItemSummary(
@@ -599,17 +661,23 @@ data class SoldItemSummary(
 
 enum class SellerPayoutScope {
     TODAY_ONLY,
+    YESTERDAY_ONLY,
+    SPECIFIC_DATE,
     ALL_UNPAID
 }
 
 data class SellerPayoutPreview(
     val scope: SellerPayoutScope,
     val periodLabel: String,
+    val salesDateLabel: String = periodLabel,
+    val selectedDateMillis: Long? = null,
     val soldItems: List<SoldItemSummary>,
     val itemIds: List<Long>,
     val affectedTransactionIds: Set<Long>,
     val totalRightsForScope: Double,
     val todayUnpaidTotal: Double,
+    val yesterdayUnpaidTotal: Double = 0.0,
+    val yesterdayDateLabel: String = "",
     val allUnpaidTotal: Double,
     val previousDaysUnpaidTotal: Double
 )
@@ -618,8 +686,63 @@ data class SellerPaymentBatchResult(
     val payment: SellerPayment,
     val soldItems: List<SoldItemSummary>,
     val periodLabel: String,
+    val salesDateLabel: String = periodLabel,
     val remainingBalanceAfterPayment: Double,
     val affectedTransactionIds: Set<Long>
+)
+
+data class HistoricalPaidCleanupResult(
+    val markedItemsCount: Int,
+    val affectedTransactionIds: Set<Long>,
+    val affectedSellerIds: Set<Long>
+)
+
+enum class SupplierSalesPeriodFilter {
+    TODAY,
+    YESTERDAY,
+    LAST_7_DAYS,
+    CUSTOM_DATE,
+    CUSTOM_MONTH
+}
+
+enum class SupplierSalesStatusFilter {
+    ALL,
+    UNPAID,
+    PAID
+}
+
+data class SupplierSaleLineItem(
+    val transactionId: Long,
+    val transactionItemId: Long,
+    val transactionNumber: String,
+    val timestamp: Long,
+    val productName: String,
+    val quantity: Int,
+    val unit: String,
+    val unitPrice: Double,
+    val subtotal: Double,
+    val sellerSharePerUnit: Double,
+    val totalSellerShare: Double,
+    val totalAdminProfit: Double,
+    val paymentMethod: String,
+    val isPaidToVendor: Boolean,
+    val paymentBatchId: String? = null
+)
+
+data class SupplierSalesListSnapshot(
+    val seller: Seller,
+    val periodFilter: SupplierSalesPeriodFilter,
+    val statusFilter: SupplierSalesStatusFilter,
+    val periodLabel: String,
+    val statusLabel: String,
+    val totalQtySold: Int,
+    val totalGrossOmzet: Double,
+    val totalCommission: Double,
+    val totalSellerShare: Double,
+    val unpaidSellerShare: Double,
+    val paidSellerShare: Double,
+    val entries: List<SupplierSaleLineItem>,
+    val generatedAtMillis: Long = System.currentTimeMillis()
 )
 
 data class ProductSaleHistoryEntry(

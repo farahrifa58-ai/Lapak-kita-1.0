@@ -87,6 +87,7 @@ fun SellersScreen(
     var exportTargetSellerId by remember { mutableStateOf<Long?>(null) }
     var isExportingSellerReport by remember { mutableStateOf(false) }
     var lastSavedReportFile by remember { mutableStateOf<SellerReportExporter.SavedReportFile?>(null) }
+    var supplierSalesListTargetSeller by remember { mutableStateOf<Seller?>(null) }
 
     val productsBySellerId = remember(allProductsWithDetails) {
         allProductsWithDetails.groupBy { it.product.sellerId }
@@ -497,6 +498,9 @@ fun SellersScreen(
                             exportTargetSellerId = item.seller.id
                             lastSavedReportFile = null
                             showSellerExportDialog = true
+                        },
+                        onOpenSalesList = {
+                            supplierSalesListTargetSeller = item.seller
                         }
                     )
                 }
@@ -787,18 +791,25 @@ fun SellersScreen(
     var payoutScope by remember(paymentTargetSellerDetail?.seller?.id) {
         mutableStateOf(SellerPayoutScope.TODAY_ONLY)
     }
+    var payoutSelectedDateMillis by remember(paymentTargetSellerDetail?.seller?.id) {
+        mutableStateOf<Long?>(null)
+    }
     var payoutPreview by remember { mutableStateOf<SellerPayoutPreview?>(null) }
 
-    LaunchedEffect(paymentTargetSellerDetail, payoutScope) {
+    LaunchedEffect(paymentTargetSellerDetail, payoutScope, payoutSelectedDateMillis) {
         val target = paymentTargetSellerDetail
         payoutPreview = if (target != null) {
-            viewModel.getSellerPayoutPreview(target.seller.id, payoutScope)
+            viewModel.getSellerPayoutPreview(
+                sellerId = target.seller.id,
+                scope = payoutScope,
+                selectedDateMillis = payoutSelectedDateMillis
+            )
         } else {
             null
         }
     }
 
-    // Payout Settlement Dialog (strictly scoped to Today Only by default, with optional All Unpaid toggle)
+    // Payout Settlement Dialog (Hari Ini / Kemarin / Kalender / Semua Belum Dibayar)
     paymentTargetSellerDetail?.let { sellerDetail ->
         SellerPaymentDialog(
             sellerDetail = sellerDetail,
@@ -806,20 +817,34 @@ fun SellersScreen(
             soldItems = payoutPreview?.soldItems.orEmpty(),
             payoutPreview = payoutPreview,
             selectedScope = payoutScope,
+            selectedDateMillis = payoutSelectedDateMillis,
             onScopeChange = { payoutScope = it },
-            onConfirm = { amount, notes, method, scopeSelected ->
+            onSpecificDateSelected = { payoutSelectedDateMillis = it },
+            onConfirm = { amount, notes, method, scopeSelected, pickedDateMillis ->
                 viewModel.recordSellerPayment(
                     sellerId = sellerDetail.seller.id,
                     amount = amount,
                     notes = notes,
                     method = method,
-                    scope = scopeSelected
+                    scope = scopeSelected,
+                    selectedDateMillis = pickedDateMillis
                 ) {
                     paymentTargetSellerDetail = null
                     Toast.makeText(context, "Setoran ${LapakViewModel.formatRupiah(amount)} berhasil dicatat!", Toast.LENGTH_SHORT).show()
                 }
             },
             onDismiss = { paymentTargetSellerDetail = null }
+        )
+    }
+
+    // List Penjualan per Supplier Dialog
+    supplierSalesListTargetSeller?.let { targetSeller ->
+        SupplierSalesListDialog(
+            seller = targetSeller,
+            shopProfile = shopProfile,
+            viewModel = viewModel,
+            isOwner = isOwner,
+            onDismiss = { supplierSalesListTargetSeller = null }
         )
     }
 
@@ -1166,7 +1191,8 @@ fun SellerCard(
     onDeleteProduct: (ProductDetailItem) -> Unit,
     onViewSaleHistory: (ProductDetailItem) -> Unit = {},
     onCorrectSoldCount: (ProductDetailItem) -> Unit = {},
-    onExportSellerReport: () -> Unit = {}
+    onExportSellerReport: () -> Unit = {},
+    onOpenSalesList: () -> Unit = {}
 ) {
     val lapakColors = LocalLapakColors.current
     var isExpandedInline by remember { mutableStateOf(false) }
@@ -1261,6 +1287,11 @@ fun SellerCard(
                             )
                         }
                         DropdownMenu(expanded = showOverflowMenu, onDismissRequest = { showOverflowMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("List Penjualan Supplier") },
+                                leadingIcon = { Icon(Icons.Default.FormatListBulleted, contentDescription = null) },
+                                onClick = { showOverflowMenu = false; onOpenSalesList() }
+                            )
                             if (isOwner) {
                                 DropdownMenuItem(
                                     text = { Text("Bukti / Struk Setoran") },
@@ -1746,6 +1777,34 @@ fun SellerCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Dedicated "List Penjualan" Button per Supplier Card
+            OutlinedButton(
+                onClick = onOpenSalesList,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .testTag("seller_sales_list_btn_${item.seller.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FormatListBulleted,
+                    contentDescription = "List Penjualan Supplier",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "List Penjualan",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
         }
     }

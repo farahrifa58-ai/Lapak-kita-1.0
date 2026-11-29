@@ -822,6 +822,7 @@
         <div class="stat-card sky">
           <div class="stat-label">Barang Terjual</div>
           <div class="stat-value" id="statTotalSold">0</div>
+          <div class="stat-sub" id="statSoldPeriod" style="font-size:10.5px;color:var(--text-muted);margin-top:2px;font-weight:600;">Hari Ini</div>
         </div>
         <div class="stat-card amber">
           <div class="stat-label">Setoran Belum Dibayar</div>
@@ -1300,6 +1301,20 @@
 
       statTotalStock.textContent = `${vendorData.summaryTotalStock ?? 0} pcs`;
       statTotalSold.textContent = `${vendorData.summaryTotalSold ?? 0} pcs`;
+      const statSoldPeriodEl = document.getElementById("statSoldPeriod");
+      if (statSoldPeriodEl) {
+        try {
+          const todayWibLabel = new Intl.DateTimeFormat("id-ID", {
+            timeZone: "Asia/Jakarta",
+            day: "2-digit",
+            month: "short",
+            year: "numeric"
+          }).format(new Date());
+          statSoldPeriodEl.textContent = `Hari Ini • ${todayWibLabel}`;
+        } catch (_) {
+          statSoldPeriodEl.textContent = "Hari Ini";
+        }
+      }
       statUnpaidBalance.textContent = formatRupiah(vendorData.summaryUnpaidBalance ?? 0);
 
       if (!activeWriteToken) {
@@ -1394,6 +1409,7 @@
         }
 
         const stock = getProductStock(p);
+        const soldToday = Math.max(0, Number(p.todaySoldCount ?? p.soldCount ?? 0));
         const addedQty = Math.max(0, Number(draftStockAdditions[id] || 0));
 
         let stockBadgeClass = "badge-success";
@@ -1414,7 +1430,7 @@
                   <h4 class="product-name">${escapeHtml(displayName)}</h4>
                   ${editDraft ? `<span class="badge badge-warn">Diedit</span>` : ""}
                 </div>
-                <div class="product-meta">${escapeHtml(displayCat || "Makanan")} • Satuan: ${escapeHtml(displayUnit)}</div>
+                <div class="product-meta">${escapeHtml(displayCat || "Makanan")} • Satuan: ${escapeHtml(displayUnit)} • Terjual hari ini: <strong>${soldToday} ${escapeHtml(displayUnit)}</strong></div>
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                 <span class="badge ${stockBadgeClass}">${stockLabel}</span>

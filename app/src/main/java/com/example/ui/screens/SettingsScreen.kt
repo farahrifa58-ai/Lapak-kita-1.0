@@ -210,6 +210,8 @@ fun SettingsScreen(
     var showAboutDialog by remember { mutableStateOf(false) }
     var showRestorePrompt by remember { mutableStateOf(false) }
     var jsonInputForRestore by remember { mutableStateOf("") }
+    var showConfirmMarkHistoricalPaid by remember { mutableStateOf(false) }
+    var isMarkingHistoricalPaid by remember { mutableStateOf(false) }
 
     val signedInEmail = remember(viewModel.currentUserId) {
         Firebase.auth.currentUser?.email ?: "Admin Lapak"
@@ -501,6 +503,51 @@ fun SettingsScreen(
                                 onClick = { activeSubPage = SettingsSubPage.CADANGAN },
                                 testTag = "menu_backup_restore"
                             )
+                        }
+
+                        // Pemeliharaan Data (1-klik Tandai Riwayat Lama Sudah Lunas)
+                        item {
+                            SettingsSubPageCard {
+                                Text(
+                                    text = "Pemeliharaan Data",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Rapikan transaksi lama sebelum hari ini yang sudah dibayar sebelumnya dalam 1 klik agar tidak ikut terhitung di tagihan baru.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = { showConfirmMarkHistoricalPaid = true },
+                                    enabled = !isMarkingHistoricalPaid,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_mark_historical_paid_main")
+                                ) {
+                                    if (isMarkingHistoricalPaid) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Memproses...", fontWeight = FontWeight.Bold)
+                                    } else {
+                                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Tandai Riwayat Lama Sudah Lunas (Sebelum Hari Ini)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -900,7 +947,9 @@ fun SettingsScreen(
                                             viewModel.shareTextToWhatsApp(context, json)
                                         }
                                     },
-                                    onOpenRestoreDialog = { showRestorePrompt = true }
+                                    onOpenRestoreDialog = { showRestorePrompt = true },
+                                    isMarkingHistoricalPaid = isMarkingHistoricalPaid,
+                                    onRequestMarkHistoricalPaid = { showConfirmMarkHistoricalPaid = true }
                                 )
                             }
 
@@ -1037,6 +1086,55 @@ fun SettingsScreen(
                 TextButton(
                     onClick = { showConfirmResetStockDialog = false },
                     enabled = !isResettingStock
+                ) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showConfirmMarkHistoricalPaid) {
+        AlertDialog(
+            onDismissRequest = { if (!isMarkingHistoricalPaid) showConfirmMarkHistoricalPaid = false },
+            icon = {
+                Icon(
+                    Icons.Default.DoneAll,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    text = "Tandai Riwayat Lama Sudah Lunas?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Seluruh item transaksi penjualan sebelum hari ini (sebelum pukul 00:00 WIB hari ini) yang masih berstatus Belum Dibayar akan ditandai Sudah Lunas. Transaksi hari ini TIDAK akan diubah dan tetap terhitung normal.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isMarkingHistoricalPaid = true
+                        viewModel.markHistoricalUnpaidBeforeTodayAsPaid { _, msg ->
+                            isMarkingHistoricalPaid = false
+                            showConfirmMarkHistoricalPaid = false
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    enabled = !isMarkingHistoricalPaid,
+                    modifier = Modifier.testTag("confirm_mark_historical_paid_button")
+                ) {
+                    Text(if (isMarkingHistoricalPaid) "Memproses..." else "Ya, Tandai Lunas", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmMarkHistoricalPaid = false },
+                    enabled = !isMarkingHistoricalPaid
                 ) {
                     Text("Batal")
                 }

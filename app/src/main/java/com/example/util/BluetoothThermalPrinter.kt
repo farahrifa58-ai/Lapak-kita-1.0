@@ -276,12 +276,15 @@ object BluetoothThermalPrinter {
         val dash = "-".repeat(w)
         val eq = "=".repeat(w)
         val sdf = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
-        val dateStr = sdf.format(Date(payment.paymentDate))
+        val payDateStr = sdf.format(Date(payment.paymentDate))
+        val effectiveSalesDate = periodLabel.ifBlank {
+            SimpleDateFormat("dd MMM yyyy", Locale("id", "ID")).format(Date(payment.paymentDate))
+        }
         val totalSoldRights = soldItems.sumOf { it.totalSellerShare }
-        val totalRightsTitle = if (periodLabel.startsWith("Semua", ignoreCase = true)) {
-            "TOTAL HAK PERIODE"
-        } else {
-            "TOTAL HAK HARI INI"
+        val totalRightsTitle = when {
+            effectiveSalesDate.startsWith("Semua", ignoreCase = true) -> "TOTAL HAK PERIODE"
+            effectiveSalesDate.contains("Hari Ini", ignoreCase = true) -> "TOTAL HAK HARI INI"
+            else -> "TOTAL HAK PENJUALAN"
         }
 
         return buildString {
@@ -289,10 +292,8 @@ object BluetoothThermalPrinter {
             appendLine(centerText("BUKTI BAYAR PENYETOR", w))
             appendLine(eq)
             appendLine(twoColumns("No", "PAY-${payment.id}", w))
-            appendLine(twoColumns("Waktu", dateStr, w))
-            if (periodLabel.isNotBlank()) {
-                appendLine(wrapLine("Periode: $periodLabel", w))
-            }
+            appendLine(twoColumns("Tgl. Bayar", payDateStr, w))
+            appendLine(wrapLine("Hasil Jualan: $effectiveSalesDate", w))
             appendLine(twoColumns("Penyetor", seller.name, w))
             appendLine(twoColumns("Metode", payment.paymentMethod, w))
             if (payment.notes.isNotBlank()) {

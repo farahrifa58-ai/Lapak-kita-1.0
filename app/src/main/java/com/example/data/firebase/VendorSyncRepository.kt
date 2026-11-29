@@ -120,11 +120,14 @@ class VendorSyncRepository(
                 "adminProfitPerUnit" to safeAdminProfit,
                 "stock" to safeStock,
                 "currentStock" to safeStock,
-                "soldCount" to detail.soldCount.coerceAtLeast(0),
+                "soldCount" to detail.todaySoldCount.coerceAtLeast(0),
                 "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
+                "lifetimeSoldCount" to detail.soldCount.coerceAtLeast(0),
                 "isActive" to p.isActive
             )
         }
+
+        val currentCycleTotalSold = sellerProducts.sumOf { it.todaySoldCount.coerceAtLeast(0) }
 
         val vendorPath = "lapak_vendors/$vendorCode"
         val vendorRef = vendorsCollection.document(vendorCode)
@@ -163,7 +166,7 @@ class VendorSyncRepository(
                     "adminFeeType" to feeType,
                     "adminFeeValue" to feeValue,
                     "summaryTotalStock" to sellerDetail.totalStock.coerceAtLeast(0),
-                    "summaryTotalSold" to sellerDetail.totalSoldQty.coerceAtLeast(0),
+                    "summaryTotalSold" to currentCycleTotalSold,
                     "summaryUnpaidBalance" to sellerDetail.remainingBalance.coerceAtLeast(0.0),
                     "products" to productMaps,
                     "lastProcessedSubmissionId" to preservedSubmissionId,

@@ -1092,7 +1092,9 @@ internal fun CadanganSubPage(
     onRestoreFromGoogleDrive: () -> Unit,
     onCopyJson: () -> Unit,
     onShareToWhatsApp: () -> Unit,
-    onOpenRestoreDialog: () -> Unit
+    onOpenRestoreDialog: () -> Unit,
+    isMarkingHistoricalPaid: Boolean = false,
+    onRequestMarkHistoricalPaid: () -> Unit = {}
 ) {
     val lapakColors = LocalLapakColors.current
 
@@ -1297,6 +1299,66 @@ internal fun CadanganSubPage(
                 Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Pulihkan via Teks JSON", fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Card 3: Pemeliharaan Data (Tandai Riwayat Lama Sudah Lunas)
+        SettingsSubPageCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NeuIconBadge(
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    size = 42.dp
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DoneAll,
+                        contentDescription = "Pemeliharaan Data",
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pemeliharaan Data",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Rapikan transaksi lama sebelum hari ini yang sudah dibayar pada versi sebelumnya agar tidak muncul lagi sebagai tunggakan.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = onRequestMarkHistoricalPaid,
+                enabled = !isMarkingHistoricalPaid,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_mark_historical_paid_subpage")
+            ) {
+                if (isMarkingHistoricalPaid) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onSecondary,
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Memproses...", fontWeight = FontWeight.Bold)
+                } else {
+                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Tandai Riwayat Lama Sudah Lunas (Sebelum Hari Ini)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

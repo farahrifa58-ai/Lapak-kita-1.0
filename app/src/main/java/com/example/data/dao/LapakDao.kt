@@ -206,6 +206,24 @@ interface LapakDao {
         productName: String
     ): Int
 
+    @Query("""
+        SELECT ti.* FROM transaction_items ti
+        INNER JOIN transactions t ON ti.transactionId = t.id
+        WHERE t.isCancelled = 0 AND ti.isPaidToVendor = 0 AND t.timestamp < :cutoffMillis
+        ORDER BY t.timestamp ASC
+    """)
+    suspend fun getUnpaidSoldItemsBefore(cutoffMillis: Long): List<TransactionItem>
+
+    @Query("""
+        UPDATE transaction_items
+        SET isPaidToVendor = 1, paymentBatchId = :batchId
+        WHERE isPaidToVendor = 0
+          AND transactionId IN (
+              SELECT id FROM transactions WHERE isCancelled = 0 AND timestamp < :cutoffMillis
+          )
+    """)
+    suspend fun markUnpaidItemsBeforePaid(cutoffMillis: Long, batchId: String): Int
+
     // Seller Payments
     @Query("SELECT * FROM seller_payments ORDER BY paymentDate DESC")
     fun getAllPaymentsFlow(): Flow<List<SellerPayment>>
