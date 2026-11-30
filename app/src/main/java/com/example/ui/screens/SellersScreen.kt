@@ -668,7 +668,10 @@ fun SellersScreen(
     }
 
     // Admin Full Stock Editor Dialog (increase, decrease, or set exact stock)
-    editStockTargetProduct?.let { prodDetail ->
+    editStockTargetProduct?.let { selectedDetail ->
+        val prodDetail = remember(allProductsWithDetails, selectedDetail.product.id) {
+            allProductsWithDetails.firstOrNull { it.product.id == selectedDetail.product.id } ?: selectedDetail
+        }
         EditStockDialog(
             productDetail = prodDetail,
             onConfirm = { newStock, reason ->
@@ -677,11 +680,11 @@ fun SellersScreen(
                     productId = prodDetail.product.id,
                     targetStock = newStock,
                     reason = reason,
-                    onSuccess = { finalStock ->
+                    onSuccess = {
                         editStockTargetProduct = null
                         Toast.makeText(
                             context,
-                            "Stok ${prodDetail.product.name} diperbarui menjadi $finalStock ${prodDetail.product.unit}",
+                            "Perubahan berhasil disimpan",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -876,7 +879,10 @@ fun SellersScreen(
     }
 
     // Edit Seller Dialog
-    editTargetSeller?.let { seller ->
+    editTargetSeller?.let { selectedSeller ->
+        val seller = remember(rawSellers, selectedSeller.id) {
+            rawSellers.firstOrNull { it.id == selectedSeller.id } ?: selectedSeller
+        }
         EditSellerDialog(
             seller = seller,
             appSettings = appSettings,
@@ -884,7 +890,7 @@ fun SellersScreen(
             onConfirm = { updated ->
                 viewModel.updateSeller(updated) {
                     editTargetSeller = null
-                    Toast.makeText(context, "Data penyetor ${updated.name} berhasil diperbarui", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
                 }
             },
             onDismiss = { editTargetSeller = null }
@@ -981,12 +987,12 @@ fun SellersScreen(
                     todayOnly = todayOnly,
                     adjustStock = adjustStock,
                     reason = reason,
-                    onSuccess = { res ->
+                    onSuccess = {
                         correctSoldTargetProduct = null
                         Toast.makeText(
                             context,
-                            "Jumlah terjual ${freshProd.product.name} dikoreksi: ${res.previousSoldCount} → ${res.newSoldCount} ${freshProd.product.unit}",
-                            Toast.LENGTH_LONG
+                            "Perubahan berhasil disimpan",
+                            Toast.LENGTH_SHORT
                         ).show()
                     },
                     onError = { err ->
@@ -1015,7 +1021,10 @@ fun SellersScreen(
     }
 
     // Edit Product Dialog directly from SellersScreen
-    editTargetProduct?.let { prodDetail ->
+    editTargetProduct?.let { selectedDetail ->
+        val prodDetail = remember(allProductsWithDetails, selectedDetail.product.id) {
+            allProductsWithDetails.firstOrNull { it.product.id == selectedDetail.product.id } ?: selectedDetail
+        }
         EditProductDialog(
             product = prodDetail.product,
             seller = prodDetail.seller,
@@ -1024,6 +1033,7 @@ fun SellersScreen(
             onConfirm = { updated ->
                 viewModel.updateProduct(updated) {
                     editTargetProduct = null
+                    Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
                 }
             },
             onDismiss = { editTargetProduct = null }

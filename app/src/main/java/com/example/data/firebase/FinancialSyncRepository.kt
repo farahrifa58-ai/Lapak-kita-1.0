@@ -40,7 +40,8 @@ data class CloudVendorProductRecord(
     val sellerShare: Double,
     val adminProfitPerUnit: Double,
     val currentStock: Int,
-    val isActive: Boolean
+    val isActive: Boolean,
+    val localProductId: Long = 0L
 )
 
 data class CloudVendorCatalogRecord(
@@ -132,7 +133,8 @@ data class CloudUserSettingsDoc(
     val cashierShowOmzet: Boolean?,
     val cashierShowProfit: Boolean?,
     val cashierShowExpenses: Boolean?,
-    val isFromCache: Boolean = false
+    val isFromCache: Boolean = false,
+    val businessName: String? = null
 )
 
 data class CloudDailyClosingRecord(
@@ -608,6 +610,40 @@ class FinancialSyncRepository(
         }
     }
 
+    suspend fun syncBusinessNameToFirestore(
+        businessName: String,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val cleanName = businessName.trim().ifEmpty { "Lapak Kita" }.take(120)
+        val path = "users/$uid"
+        val docRef = db.collection("users").document(uid)
+        return try {
+            docRef.update(
+                mapOf(
+                    "businessName" to cleanName,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            try {
+                handleFirestoreError(e, OperationType.UPDATE, path)
+            } catch (wrapped: IllegalStateException) {
+                Result.failure(wrapped)
+            }
+        } catch (e: Exception) {
+            Log.e("FinancialSyncRepo", "Failed syncing businessName to $path", e)
+            Result.failure(e)
+        }
+    }
+
     suspend fun syncDailyClosingToFirestore(
         archive: DailyClosingArchive,
         items: List<DailyClosingItemRecord>,
@@ -900,7 +936,8 @@ class FinancialSyncRepository(
                         cashierShowOmzet = doc.getBoolean("cashierShowOmzet"),
                         cashierShowProfit = doc.getBoolean("cashierShowProfit"),
                         cashierShowExpenses = doc.getBoolean("cashierShowExpenses"),
-                        isFromCache = doc.metadata.isFromCache
+                        isFromCache = doc.metadata.isFromCache,
+                        businessName = doc.getString("businessName")?.trim()?.takeIf { it.isNotEmpty() }
                     )
                 }
             }
@@ -941,6 +978,8 @@ class FinancialSyncRepository(
                 ?: (price - share).coerceAtLeast(0.0)
             val stock = ((m["stock"] as? Number) ?: (m["currentStock"] as? Number))
                 ?.toInt()?.coerceAtLeast(0) ?: 0
+            val localProdId = ((m["localProductId"] as? Number) ?: (m["id"] as? Number))
+                ?.toLong()?.coerceAtLeast(0L) ?: 0L
             CloudVendorProductRecord(
                 name = name,
                 category = (m["category"] as? String)?.trim().orEmpty().ifEmpty { "Makanan" },
@@ -949,7 +988,8 @@ class FinancialSyncRepository(
                 sellerShare = share,
                 adminProfitPerUnit = profit,
                 currentStock = stock,
-                isActive = (m["isActive"] as? Boolean) ?: true
+                isActive = (m["isActive"] as? Boolean) ?: true,
+                localProductId = localProdId
             )
         }
 

@@ -647,9 +647,12 @@ fun SettingsScreen(
                                             footer = footerNote,
                                             shopIconKey = selectedIconKey,
                                             headerBgColorKey = selectedHeaderBgKey,
-                                            logoUri = localLogoPath
+                                            logoUri = localLogoPath,
+                                            onDone = {
+                                                activeSubPage = null
+                                                Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
+                                            }
                                         )
-                                        Toast.makeText(context, "Profil & tampilan lapak berhasil disimpan!", Toast.LENGTH_SHORT).show()
                                     }
                                 )
                             }
@@ -674,7 +677,8 @@ fun SettingsScreen(
                                             Toast.makeText(context, "Masukkan nominal/persentase tarif yang valid", Toast.LENGTH_SHORT).show()
                                         } else {
                                             viewModel.updateAdminFeeSettings(selectedFeeType, value, appSettings.webPortalBaseUrl) {
-                                                Toast.makeText(context, "Tarif admin disimpan & disinkronkan!", Toast.LENGTH_SHORT).show()
+                                                activeSubPage = null
+                                                Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     }
@@ -693,7 +697,7 @@ fun SettingsScreen(
                                     onSaveUrl = {
                                         viewModel.updateWebPortalBaseUrl(webBaseUrlText) { savedUrl ->
                                             webBaseUrlText = savedUrl
-                                            Toast.makeText(context, "URL portal disimpan & disinkronkan!", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
                                         }
                                     },
                                     onSyncAllVendors = {
@@ -742,7 +746,7 @@ fun SettingsScreen(
                                             showContact = promoShowContact,
                                             customBgUri = promoCustomBgPath
                                         ) {
-                                            Toast.makeText(context, "Pengaturan promosi disimpan!", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
                                         }
                                     },
                                     onPreviewPromo = {

@@ -540,13 +540,15 @@ class LapakViewModel(
         footer: String,
         shopIconKey: String? = null,
         headerBgColorKey: String? = null,
-        logoUri: String? = shopProfile.value.logoUri
+        logoUri: String? = shopProfile.value.logoUri,
+        onDone: () -> Unit = {}
     ) {
         viewModelScope.launch {
             val curr = shopProfile.value
+            val cleanShopName = name.trim().ifEmpty { "Lapak Kita" }
             repository.updateShopProfile(
                 curr.copy(
-                    shopName = name.trim().ifEmpty { "Lapak Kita" },
+                    shopName = cleanShopName,
                     ownerName = owner.trim(),
                     whatsappNumber = wa.trim(),
                     address = address.trim(),
@@ -556,6 +558,20 @@ class LapakViewModel(
                     logoUri = logoUri
                 )
             )
+            onDone()
+            if (canWriteToCloud() && _isOnline.value) {
+                trackBackgroundJob(
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val res = financialSyncRepository.syncBusinessNameToFirestore(
+                            businessName = cleanShopName,
+                            expectedUid = currentUserId
+                        )
+                        if (res.isSuccess) markCloudSyncedNow() else markPendingCloudSync()
+                    }
+                )
+            } else {
+                markPendingCloudSync()
+            }
             syncAllVendorsToCloud()
         }
     }
@@ -1009,6 +1025,33 @@ class LapakViewModel(
         //    and finish merging into local Room state.
         // 4. ONLY THEN flip `isCloudLoaded = true` and start secondary watchers.
         //    NEVER auto-upload empty local state or overwrite `lapak_vendors/*` on startup.
+        // Keep active Cashier cart items reactively synced with any live product, price, seller, or stock edits
+        val cartSyncJob = viewModelScope.launch {
+            repository.productsWithDetails.collect { latestProducts ->
+                val currentCart = _cart.value
+                if (currentCart.isEmpty()) return@collect
+                val detailByProductId = latestProducts.associateBy { it.product.id }
+                val reconciled = currentCart.mapNotNull { cartItem ->
+                    val fresh = detailByProductId[cartItem.product.id] ?: return@mapNotNull null
+                    if (fresh.currentStock <= 0) return@mapNotNull null
+                    val clampedQty = minOf(cartItem.quantity, fresh.currentStock)
+                    val freshLot = fresh.activeLots.firstOrNull { it.id == cartItem.stockLot.id }
+                        ?: fresh.activeLots.firstOrNull()
+                        ?: cartItem.stockLot
+                    cartItem.copy(
+                        product = fresh.product,
+                        seller = fresh.seller,
+                        stockLot = freshLot,
+                        quantity = clampedQty
+                    )
+                }
+                if (reconciled != currentCart) {
+                    _cart.value = reconciled
+                }
+            }
+        }
+        trackListenerJob(cartSyncJob)
+
         val startupJob = viewModelScope.launch {
             if (!sessionActiveFlag.get()) return@launch
             repository.ensureDefaultProfileAndSettings(initialBusinessName)
@@ -2155,6 +2198,47 @@ class LapakViewModel(
                 onSuccess()
             } else {
                 onError(res.exceptionOrNull()?.message ?: "Gagal membatalkan transaksi")
+            }
+        }
+    }
+
+    fun updateTransaction(
+        trxId: Long,
+        paymentMethod: String,
+        cashReceived: Double,
+        updatedItemQuantities: Map<Long, Int>,
+        onSuccess: (LapakTransaction) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = repository.updateTransaction(
+                transactionId = trxId,
+                paymentMethod = paymentMethod,
+                cashReceived = cashReceived,
+                updatedItemQuantities = updatedItemQuantities
+            )
+            if (res.isSuccess) {
+                val editResult = res.getOrThrow()
+                onSuccess(editResult.transaction)
+                editResult.affectedSellerIds.forEach { sellerId ->
+                    syncSingleSellerToCloud(sellerId)
+                }
+                if (canWriteToCloud() && _isOnline.value) {
+                    trackBackgroundJob(
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val syncRes = financialSyncRepository.syncTransactionToFirestore(
+                                transaction = editResult.transaction,
+                                items = editResult.items,
+                                expectedUid = currentUserId
+                            )
+                            if (syncRes.isSuccess) markCloudSyncedNow() else markPendingCloudSync()
+                        }
+                    )
+                } else {
+                    markPendingCloudSync()
+                }
+            } else {
+                onError(res.exceptionOrNull()?.message ?: "Gagal memperbarui transaksi")
             }
         }
     }

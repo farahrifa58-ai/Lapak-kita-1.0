@@ -100,6 +100,12 @@ data class SellerCloudSyncSnapshot(
     val appSettings: AppSettings
 )
 
+data class TransactionEditResult(
+    val transaction: LapakTransaction,
+    val items: List<TransactionItem>,
+    val affectedSellerIds: Set<Long>
+)
+
 class LapakRepository(private val dao: LapakDao) {
 
     // Shop Profile
@@ -464,7 +470,24 @@ class LapakRepository(private val dao: LapakDao) {
     }
 
     suspend fun updateSeller(seller: Seller) = withContext(Dispatchers.IO) {
-        dao.updateSeller(seller)
+        val existing = dao.getSellerById(seller.id)
+        val cleanName = seller.name.trim().ifEmpty { existing?.name ?: "Penyetor" }
+        val safeSeller = seller.copy(
+            name = cleanName,
+            whatsappNumber = seller.whatsappNumber.trim(),
+            address = seller.address.trim(),
+            notes = seller.notes.trim(),
+            vendorCode = seller.vendorCode.takeIf { VendorCodeGenerator.isValidVendorCode(it) }
+                ?: existing?.vendorCode?.takeIf { VendorCodeGenerator.isValidVendorCode(it) }
+                ?: VendorCodeGenerator.generateVendorCode(),
+            writeToken = seller.writeToken.takeIf { VendorCodeGenerator.isValidWriteToken(it) }
+                ?: existing?.writeToken?.takeIf { VendorCodeGenerator.isValidWriteToken(it) }
+                ?: VendorCodeGenerator.generateWriteToken()
+        )
+        dao.updateSeller(safeSeller)
+        if (existing == null || existing.name != safeSeller.name) {
+            dao.updateSellerNameInTransactionItems(safeSeller.id, safeSeller.name)
+        }
     }
 
     suspend fun deleteSeller(seller: Seller) = withContext(Dispatchers.IO) {
@@ -507,10 +530,17 @@ class LapakRepository(private val dao: LapakDao) {
     }
 
     suspend fun updateProduct(product: Product) = withContext(Dispatchers.IO) {
+        val existing = dao.getProductById(product.id)
+        val cleanName = product.name.trim().ifEmpty { existing?.name ?: "Produk" }
+        val cleanCategory = product.category.trim().ifEmpty { existing?.category ?: "Makanan" }
+        val cleanUnit = product.unit.trim().ifEmpty { existing?.unit ?: "pcs" }
         val safePrice = product.sellingPrice.coerceAtLeast(0.0)
         val safeShare = product.sellerShare.coerceIn(0.0, safePrice)
         val safeProfit = (safePrice - safeShare).coerceAtLeast(0.0)
         val normalized = product.copy(
+            name = cleanName,
+            category = cleanCategory,
+            unit = cleanUnit,
             sellingPrice = safePrice,
             sellerShare = safeShare,
             adminProfitPerUnit = safeProfit
@@ -528,6 +558,10 @@ class LapakRepository(private val dao: LapakDao) {
                     )
                 )
             }
+        }
+        // Propagate updated display name/unit to transaction_items while preserving historical sold prices/quantities
+        if (existing == null || existing.name != normalized.name || existing.unit != normalized.unit) {
+            dao.updateProductMetadataInTransactionItems(normalized.id, normalized.name, normalized.unit)
         }
     }
 
@@ -1058,6 +1092,180 @@ data class FinancialData(
         dao.updateTransaction(updatedTrx)
 
         Result.success(Unit)
+    }
+
+    /**
+     * Edits an existing non-cancelled transaction IN-PLACE (preserving its original `id` and `transactionNumber`),
+     * reconciles stock lots FIFO for any item quantity increases/decreases/removals, logs StockMovement(KOREKSI),
+     * and recalculates totalAmount, totalItemsCount, totalSellerShare, totalAdminProfit, cashReceived, and changeGiven.
+     */
+    suspend fun updateTransaction(
+        transactionId: Long,
+        paymentMethod: String,
+        cashReceived: Double,
+        updatedItemQuantities: Map<Long, Int>
+    ): Result<TransactionEditResult> = withContext(Dispatchers.IO) {
+        val existingTrx = dao.getTransactionById(transactionId)
+            ?: return@withContext Result.failure(Exception("Transaksi tidak ditemukan"))
+        if (existingTrx.isCancelled) {
+            return@withContext Result.failure(Exception("Transaksi yang sudah dibatalkan tidak dapat diedit"))
+        }
+
+        val existingItems = dao.getItemsForTransaction(transactionId)
+        if (existingItems.isEmpty()) {
+            return@withContext Result.failure(Exception("Detail item transaksi tidak ditemukan"))
+        }
+
+        val cleanMethod = paymentMethod.trim().ifEmpty { existingTrx.paymentMethod }
+        val proposedPlan = existingItems.map { item ->
+            val newQty = (updatedItemQuantities[item.id] ?: item.quantity).coerceAtLeast(0)
+            item to newQty
+        }
+
+        if (proposedPlan.none { it.second > 0 }) {
+            return@withContext Result.failure(Exception("Transaksi harus memiliki minimal 1 item. Gunakan fitur Batalkan jika ingin menghapus seluruh transaksi."))
+        }
+
+        // First pass: validate sufficient stock before mutating anything
+        val additionalStockNeededByProduct = mutableMapOf<Long, Int>()
+        for ((item, newQty) in proposedPlan) {
+            val qtyDelta = newQty - item.quantity
+            if (qtyDelta > 0 && item.productId > 0L) {
+                additionalStockNeededByProduct[item.productId] =
+                    (additionalStockNeededByProduct[item.productId] ?: 0) + qtyDelta
+            }
+        }
+        for ((productId, neededExtra) in additionalStockNeededByProduct) {
+            val available = dao.getProductTotalStock(productId)
+            if (available < neededExtra) {
+                val prodName = existingItems.firstOrNull { it.productId == productId }?.productName ?: "Produk"
+                return@withContext Result.failure(
+                    Exception("Stok '$prodName' tidak mencukupi untuk penambahan (Tersedia: $available, Tambahan: $neededExtra)")
+                )
+            }
+        }
+
+        val projectedTotalAmount = proposedPlan.sumOf { (item, newQty) -> newQty * item.unitPrice }
+        val effectiveCash = if (cleanMethod.equals("Tunai", ignoreCase = true)) {
+            if (cashReceived < projectedTotalAmount) {
+                return@withContext Result.failure(
+                    Exception("Uang diterima kurang dari total belanja terbaru")
+                )
+            }
+            cashReceived
+        } else {
+            projectedTotalAmount
+        }
+
+        val now = System.currentTimeMillis()
+        val affectedSellerIds = mutableSetOf<Long>()
+        val finalItems = mutableListOf<TransactionItem>()
+
+        // Second pass: reconcile stock lots & update/delete transaction items in-place
+        for ((item, newQty) in proposedPlan) {
+            if (item.sellerId > 0L) affectedSellerIds.add(item.sellerId)
+            val qtyDelta = newQty - item.quantity
+
+            if (qtyDelta > 0 && item.productId > 0L) {
+                var toDeduct = qtyDelta
+                val activeLots = dao.getActiveStockLotsForProduct(item.productId)
+                for (lot in activeLots) {
+                    if (toDeduct <= 0) break
+                    val deduct = minOf(lot.currentQty, toDeduct)
+                    dao.updateStockLot(lot.copy(currentQty = (lot.currentQty - deduct).coerceAtLeast(0)))
+                    toDeduct -= deduct
+                    val finalStock = dao.getProductTotalStock(item.productId)
+                    dao.insertMovement(
+                        StockMovement(
+                            productId = item.productId,
+                            sellerId = item.sellerId,
+                            stockLotId = lot.id,
+                            type = StockMovementType.KOREKSI,
+                            quantityChange = -deduct,
+                            finalStock = finalStock,
+                            reasonOrNote = "Edit TRX ${existingTrx.transactionNumber} (+$deduct ${item.unit})",
+                            timestamp = now
+                        )
+                    )
+                }
+            } else if (qtyDelta < 0 && item.productId > 0L) {
+                val restoreQty = -qtyDelta
+                val allLotsForProd = dao.getAllStockLotsForProductFlow(item.productId).first()
+                val targetLot = allLotsForProd.firstOrNull { it.id == item.stockLotId && item.stockLotId > 0L }
+                    ?: allLotsForProd.firstOrNull { it.sellerId == item.sellerId && it.currentQty > 0 }
+                    ?: allLotsForProd.firstOrNull { it.sellerId == item.sellerId }
+                if (targetLot != null) {
+                    dao.updateStockLot(targetLot.copy(currentQty = targetLot.currentQty + restoreQty))
+                } else {
+                    dao.insertStockLot(
+                        StockLot(
+                            productId = item.productId,
+                            sellerId = item.sellerId,
+                            initialQty = restoreQty,
+                            currentQty = restoreQty,
+                            unit = item.unit,
+                            sellingPrice = item.unitPrice,
+                            sellerShare = item.sellerSharePerUnit,
+                            notes = "Restorasi edit transaksi ${existingTrx.transactionNumber}"
+                        )
+                    )
+                }
+                val finalStock = dao.getProductTotalStock(item.productId)
+                dao.insertMovement(
+                    StockMovement(
+                        productId = item.productId,
+                        sellerId = item.sellerId,
+                        stockLotId = targetLot?.id,
+                        type = StockMovementType.KOREKSI,
+                        quantityChange = restoreQty,
+                        finalStock = finalStock,
+                        reasonOrNote = "Edit TRX ${existingTrx.transactionNumber} (-$restoreQty ${item.unit})",
+                        timestamp = now
+                    )
+                )
+            }
+
+            if (newQty == 0) {
+                dao.deleteTransactionItem(item)
+            } else if (newQty != item.quantity) {
+                val updatedItem = item.copy(
+                    quantity = newQty,
+                    subtotal = newQty * item.unitPrice,
+                    totalSellerShare = newQty * item.sellerSharePerUnit,
+                    totalAdminProfit = newQty * item.adminProfitPerUnit
+                )
+                dao.updateTransactionItem(updatedItem)
+                finalItems.add(updatedItem)
+            } else {
+                finalItems.add(item)
+            }
+        }
+
+        val newTotalAmount = finalItems.sumOf { it.subtotal }
+        val newTotalItemsCount = finalItems.sumOf { it.quantity }
+        val newTotalSellerShare = finalItems.sumOf { it.totalSellerShare }
+        val newTotalAdminProfit = finalItems.sumOf { it.totalAdminProfit }
+        val finalCashReceived = if (cleanMethod.equals("Tunai", ignoreCase = true)) effectiveCash else newTotalAmount
+        val newChangeGiven = (finalCashReceived - newTotalAmount).coerceAtLeast(0.0)
+
+        val updatedTrx = existingTrx.copy(
+            totalAmount = newTotalAmount,
+            totalItemsCount = newTotalItemsCount,
+            cashReceived = finalCashReceived,
+            changeGiven = newChangeGiven,
+            paymentMethod = cleanMethod,
+            totalAdminProfit = newTotalAdminProfit,
+            totalSellerShare = newTotalSellerShare
+        )
+        dao.updateTransaction(updatedTrx)
+
+        Result.success(
+            TransactionEditResult(
+                transaction = updatedTrx,
+                items = finalItems,
+                affectedSellerIds = affectedSellerIds
+            )
+        )
     }
 
     // Transactions list & items
@@ -2365,6 +2573,9 @@ data class FinancialData(
                             customAdminFeeValue = cv.customAdminFeeValue
                         )
                         dao.updateSeller(updated)
+                        if (matchedSeller.name != updated.name) {
+                            dao.updateSellerNameInTransactionItems(updated.id, updated.name)
+                        }
                         sellerByCode[cleanCode] = updated
                         sellerByName[updated.name.trim().lowercase()] = updated
                         updatedCount++
@@ -2374,14 +2585,17 @@ data class FinancialData(
                     }
                 }
 
-                // Sync products & live stock levels for this seller
-                val existingProducts = dao.getProductsBySellerDirect(targetSeller.id)
+                // Sync products & live stock levels for this seller (match by localProductId first to support renames without duplicates!)
+                val sellerLocalProducts = dao.getProductsBySellerDirect(targetSeller.id)
+                val existingProductsById = sellerLocalProducts.associateBy { it.id }.toMutableMap()
+                val existingProductsByName = sellerLocalProducts
                     .associateBy { it.name.trim().lowercase() }
                     .toMutableMap()
 
                 for (cp in cv.products) {
                     val normName = cp.name.trim().lowercase()
-                    val existingProd = existingProducts[normName]
+                    val existingProd = (if (cp.localProductId > 0L) existingProductsById[cp.localProductId] else null)
+                        ?: existingProductsByName[normName]
                     val targetProd = if (existingProd == null) {
                         val newProd = Product(
                             sellerId = targetSeller.id,
@@ -2395,18 +2609,22 @@ data class FinancialData(
                         )
                         val newProdId = dao.insertProduct(newProd)
                         val savedProd = newProd.copy(id = newProdId)
-                        existingProducts[normName] = savedProd
+                        existingProductsById[savedProd.id] = savedProd
+                        existingProductsByName[normName] = savedProd
                         updatedCount++
                         savedProd
                     } else {
-                        val prodChanged = existingProd.category != cp.category ||
+                        val prodChanged = existingProd.name != cp.name ||
+                            existingProd.category != cp.category ||
                             existingProd.unit != cp.unit ||
                             existingProd.sellingPrice != cp.sellingPrice ||
                             existingProd.sellerShare != cp.sellerShare ||
                             existingProd.adminProfitPerUnit != cp.adminProfitPerUnit ||
                             existingProd.isActive != cp.isActive
                         if (prodChanged) {
+                            val oldNormName = existingProd.name.trim().lowercase()
                             val updatedProd = existingProd.copy(
+                                name = cp.name,
                                 category = cp.category,
                                 unit = cp.unit,
                                 sellingPrice = cp.sellingPrice,
@@ -2415,7 +2633,30 @@ data class FinancialData(
                                 isActive = cp.isActive
                             )
                             dao.updateProduct(updatedProd)
-                            existingProducts[normName] = updatedProd
+                            // Keep active stock lots aligned with cloud price/share/unit updates
+                            val activeLotsForProd = dao.getActiveStockLotsForProduct(updatedProd.id)
+                            for (lot in activeLotsForProd) {
+                                if (lot.sellingPrice != updatedProd.sellingPrice ||
+                                    lot.sellerShare != updatedProd.sellerShare ||
+                                    lot.unit != updatedProd.unit
+                                ) {
+                                    dao.updateStockLot(
+                                        lot.copy(
+                                            unit = updatedProd.unit,
+                                            sellingPrice = updatedProd.sellingPrice,
+                                            sellerShare = updatedProd.sellerShare
+                                        )
+                                    )
+                                }
+                            }
+                            if (existingProd.name != updatedProd.name || existingProd.unit != updatedProd.unit) {
+                                dao.updateProductMetadataInTransactionItems(updatedProd.id, updatedProd.name, updatedProd.unit)
+                            }
+                            existingProductsById[updatedProd.id] = updatedProd
+                            if (oldNormName != normName) {
+                                existingProductsByName.remove(oldNormName)
+                            }
+                            existingProductsByName[normName] = updatedProd
                             updatedCount++
                             updatedProd
                         } else {
@@ -2597,14 +2838,19 @@ data class FinancialData(
                     importedCount++
                 } else {
                     val trxChanged = (!existing.isCancelled && cloudTrx.cancelled) ||
+                        existing.paymentMethod != cloudTrx.paymentMethod ||
                         existing.totalAmount != cloudTrx.totalAmount ||
                         existing.totalItemsCount != cloudTrx.totalItemsCount ||
+                        existing.cashReceived != cloudTrx.cashReceived ||
+                        existing.changeGiven != cloudTrx.changeGiven ||
+                        existing.totalAdminProfit != cloudTrx.totalAdminProfit ||
                         existing.totalSellerShare != cloudTrx.totalSellerShare
                     if (trxChanged) {
                         dao.updateTransaction(
                             existing.copy(
                                 isCancelled = existing.isCancelled || cloudTrx.cancelled,
                                 cancellationReason = cloudTrx.cancellationReason.ifBlank { existing.cancellationReason },
+                                paymentMethod = cloudTrx.paymentMethod,
                                 totalAmount = cloudTrx.totalAmount,
                                 totalItemsCount = cloudTrx.totalItemsCount,
                                 cashReceived = cloudTrx.cashReceived,
@@ -2616,21 +2862,37 @@ data class FinancialData(
                         importedCount++
                     }
 
-                    // Propagate cloud isPaidToVendor / paymentBatchId / corrected quantity updates to local items
+                    // Propagate cloud item edits (quantity, payment status, name, removals) in-place
                     if (cloudTrx.items.isNotEmpty()) {
                         val localItems = dao.getItemsForTransaction(existing.id)
                         val updatedItems = mutableListOf<TransactionItem>()
+                        val matchedCloudIndices = mutableSetOf<Int>()
                         for (localItem in localItems) {
-                            val matchingCloud = cloudTrx.items.firstOrNull { ci ->
-                                ci.productName.trim().equals(localItem.productName.trim(), ignoreCase = true) &&
-                                    ci.sellerName.trim().equals(localItem.sellerName.trim(), ignoreCase = true)
-                            } ?: continue
+                            val matchIdx = cloudTrx.items.indexOfFirst { ci ->
+                                (ci.productId > 0L && ci.productId == localItem.productId) ||
+                                    (ci.productName.trim().equals(localItem.productName.trim(), ignoreCase = true) &&
+                                        ci.sellerName.trim().equals(localItem.sellerName.trim(), ignoreCase = true))
+                            }
+                            if (matchIdx < 0) {
+                                // Item was removed during an edit on companion device
+                                dao.deleteTransactionItem(localItem)
+                                importedCount++
+                                continue
+                            }
+                            matchedCloudIndices.add(matchIdx)
+                            val matchingCloud = cloudTrx.items[matchIdx]
                             val paidChanged = !localItem.isPaidToVendor && matchingCloud.isPaidToVendor
                             val batchChanged = localItem.paymentBatchId.isNullOrBlank() && !matchingCloud.paymentBatchId.isNullOrBlank()
                             val qtyChanged = localItem.quantity != matchingCloud.quantity && matchingCloud.quantity > 0
-                            if (paidChanged || batchChanged || qtyChanged) {
+                            val metaChanged = localItem.productName != matchingCloud.productName ||
+                                localItem.sellerName != matchingCloud.sellerName ||
+                                localItem.unit != matchingCloud.unit
+                            if (paidChanged || batchChanged || qtyChanged || metaChanged) {
                                 updatedItems.add(
                                     localItem.copy(
+                                        productName = matchingCloud.productName,
+                                        sellerName = matchingCloud.sellerName,
+                                        unit = matchingCloud.unit,
                                         quantity = if (qtyChanged) matchingCloud.quantity else localItem.quantity,
                                         subtotal = if (qtyChanged) matchingCloud.subtotal else localItem.subtotal,
                                         totalSellerShare = if (qtyChanged) matchingCloud.totalSellerShare else localItem.totalSellerShare,
@@ -2643,6 +2905,35 @@ data class FinancialData(
                         }
                         if (updatedItems.isNotEmpty()) {
                             dao.updateTransactionItems(updatedItems)
+                            importedCount++
+                        }
+                        val newCloudItems = cloudTrx.items.mapIndexedNotNull { idx, ci ->
+                            if (idx in matchedCloudIndices) return@mapIndexedNotNull null
+                            val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName)
+                            val resolvedProductId = ci.productId.takeIf { it > 0L }
+                                ?: productIdBySellerAndName[resolvedSellerId to ci.productName.trim().lowercase()]
+                                ?: 0L
+                            TransactionItem(
+                                transactionId = existing.id,
+                                productId = resolvedProductId,
+                                sellerId = resolvedSellerId,
+                                stockLotId = 0L,
+                                productName = ci.productName,
+                                sellerName = ci.sellerName,
+                                unit = ci.unit,
+                                unitPrice = ci.unitPrice,
+                                sellerSharePerUnit = ci.sellerSharePerUnit,
+                                adminProfitPerUnit = ci.adminProfitPerUnit,
+                                quantity = ci.quantity,
+                                subtotal = ci.subtotal,
+                                totalSellerShare = ci.totalSellerShare,
+                                totalAdminProfit = ci.totalAdminProfit,
+                                isPaidToVendor = ci.isPaidToVendor,
+                                paymentBatchId = ci.paymentBatchId
+                            )
+                        }
+                        if (newCloudItems.isNotEmpty()) {
+                            dao.insertTransactionItems(newCloudItems)
                             importedCount++
                         }
                     }
@@ -2786,6 +3077,13 @@ data class FinancialData(
         )
         if (updated != curr) {
             dao.insertOrUpdateAppSettings(updated)
+        }
+        val remoteShopName = cloud.businessName?.trim().orEmpty()
+        if (remoteShopName.isNotEmpty()) {
+            val currentProfile = dao.getShopProfile() ?: ShopProfile()
+            if (currentProfile.shopName != remoteShopName) {
+                dao.insertOrUpdateShopProfile(currentProfile.copy(shopName = remoteShopName))
+            }
         }
         updated
     }

@@ -128,6 +128,15 @@ interface LapakDao {
     @Delete
     suspend fun deleteTransactionItem(item: TransactionItem)
 
+    @Query("DELETE FROM transaction_items WHERE transactionId = :transactionId")
+    suspend fun deleteItemsForTransaction(transactionId: Long)
+
+    @Query("UPDATE transaction_items SET productName = :newName, unit = :newUnit WHERE productId = :productId")
+    suspend fun updateProductMetadataInTransactionItems(productId: Long, newName: String, newUnit: String)
+
+    @Query("UPDATE transaction_items SET sellerName = :newName WHERE sellerId = :sellerId")
+    suspend fun updateSellerNameInTransactionItems(sellerId: Long, newName: String)
+
     @Query("""
         UPDATE transaction_items 
         SET isPaidToVendor = 1, paymentBatchId = :batchId 
@@ -246,6 +255,9 @@ interface LapakDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertExpense(expense: OperatingExpense): Long
+
+    @Update
+    suspend fun updateExpense(expense: OperatingExpense)
 
     @Delete
     suspend fun deleteExpense(expense: OperatingExpense)

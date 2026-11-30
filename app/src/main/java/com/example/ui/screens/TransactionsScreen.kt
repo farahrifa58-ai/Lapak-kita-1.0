@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.LapakTransaction
 import com.example.i18n.AppStrings
 import com.example.ui.components.CancelTransactionDialog
+import com.example.ui.components.EditTransactionDialog
 import com.example.ui.components.HeaderActionIconButton
 import com.example.ui.components.LapakTopHeader
 import com.example.ui.components.ManualDailyClosingDialog
@@ -45,6 +46,7 @@ fun TransactionsScreen(
     val lang by viewModel.currentLanguage.collectAsState()
     val shopProfile by viewModel.shopProfile.collectAsState()
     val transactions by viewModel.allTransactions.collectAsState()
+    val allProductsWithDetails by viewModel.productsWithDetails.collectAsState()
     val isOwner by viewModel.isOwner.collectAsState()
     val appSettings by viewModel.appSettings.collectAsState()
     val isTodayClosed by viewModel.isTodayClosed.collectAsState()
@@ -56,6 +58,7 @@ fun TransactionsScreen(
 
     var customerReceiptTarget by remember { mutableStateOf<LapakTransaction?>(null) }
     var adminDetailTarget by remember { mutableStateOf<LapakTransaction?>(null) }
+    var editTarget by remember { mutableStateOf<LapakTransaction?>(null) }
     var cancelTarget by remember { mutableStateOf<LapakTransaction?>(null) }
     var showManualClosingDialog by remember { mutableStateOf(false) }
     var isRunningClosing by remember { mutableStateOf(false) }
@@ -278,6 +281,7 @@ fun TransactionsScreen(
                         canSeeProfit = canSeeProfit,
                         onOpenCustomerReceipt = { customerReceiptTarget = trx },
                         onOpenAdminDetail = { adminDetailTarget = trx },
+                        onEdit = { editTarget = trx },
                         onCancel = { cancelTarget = trx }
                     )
                 }
@@ -285,17 +289,20 @@ fun TransactionsScreen(
         }
     }
 
-    customerReceiptTarget?.let { trx ->
-        val itemsFlow = remember(trx.id) { viewModel.getTransactionItems(trx.id) }
+    customerReceiptTarget?.let { selectedTrx ->
+        val freshTrx = remember(transactions, selectedTrx.id) {
+            transactions.firstOrNull { it.id == selectedTrx.id } ?: selectedTrx
+        }
+        val itemsFlow = remember(freshTrx.id) { viewModel.getTransactionItems(freshTrx.id) }
         val items by itemsFlow.collectAsState(initial = emptyList())
 
         ReceiptCustomerDialog(
-            transaction = trx,
+            transaction = freshTrx,
             items = items,
             shopProfile = shopProfile,
             lang = lang,
             onDismiss = { customerReceiptTarget = null },
-            onPrint = { viewModel.printCustomerReceipt(context, trx, items) },
+            onPrint = { viewModel.printCustomerReceipt(context, freshTrx, items) },
             onShareWhatsApp = { text -> viewModel.shareTextToWhatsApp(context, text) },
             onShareGeneral = { text -> viewModel.shareTextGeneral(context, text) },
             onCopy = { text -> viewModel.copyToClipboard(context, text) }
@@ -303,12 +310,15 @@ fun TransactionsScreen(
     }
 
     if (isOwner) {
-        adminDetailTarget?.let { trx ->
-            val itemsFlow = remember(trx.id) { viewModel.getTransactionItems(trx.id) }
+        adminDetailTarget?.let { selectedTrx ->
+            val freshTrx = remember(transactions, selectedTrx.id) {
+                transactions.firstOrNull { it.id == selectedTrx.id } ?: selectedTrx
+            }
+            val itemsFlow = remember(freshTrx.id) { viewModel.getTransactionItems(freshTrx.id) }
             val items by itemsFlow.collectAsState(initial = emptyList())
 
             TransactionAdminDetailDialog(
-                transaction = trx,
+                transaction = freshTrx,
                 items = items,
                 lang = lang,
                 onDismiss = { adminDetailTarget = null }
@@ -316,13 +326,46 @@ fun TransactionsScreen(
         }
     }
 
-    cancelTarget?.let { trx ->
+    editTarget?.let { selectedTrx ->
+        val freshTrx = remember(transactions, selectedTrx.id) {
+            transactions.firstOrNull { it.id == selectedTrx.id } ?: selectedTrx
+        }
+        val itemsFlow = remember(freshTrx.id) { viewModel.getTransactionItems(freshTrx.id) }
+        val items by itemsFlow.collectAsState(initial = emptyList())
+
+        EditTransactionDialog(
+            transaction = freshTrx,
+            items = items,
+            allProductsWithDetails = allProductsWithDetails,
+            onConfirm = { newMethod, newCash, updatedQuantities ->
+                viewModel.updateTransaction(
+                    trxId = freshTrx.id,
+                    paymentMethod = newMethod,
+                    cashReceived = newCash,
+                    updatedItemQuantities = updatedQuantities,
+                    onSuccess = {
+                        editTarget = null
+                        Toast.makeText(context, "Perubahan berhasil disimpan", Toast.LENGTH_SHORT).show()
+                    },
+                    onError = { err ->
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    }
+                )
+            },
+            onDismiss = { editTarget = null }
+        )
+    }
+
+    cancelTarget?.let { selectedTrx ->
+        val freshTrx = remember(transactions, selectedTrx.id) {
+            transactions.firstOrNull { it.id == selectedTrx.id } ?: selectedTrx
+        }
         CancelTransactionDialog(
-            transaction = trx,
+            transaction = freshTrx,
             lang = lang,
             onConfirm = { reason ->
                 viewModel.cancelTransaction(
-                    trxId = trx.id,
+                    trxId = freshTrx.id,
                     reason = reason,
                     onSuccess = {
                         cancelTarget = null
@@ -363,6 +406,7 @@ fun TransactionCard(
     canSeeProfit: Boolean = isOwner,
     onOpenCustomerReceipt: () -> Unit,
     onOpenAdminDetail: () -> Unit,
+    onEdit: () -> Unit,
     onCancel: () -> Unit
 ) {
     val lapakColors = LocalLapakColors.current
@@ -524,6 +568,18 @@ fun TransactionCard(
                 }
 
                 if (!trx.isCancelled) {
+                    IconButton(
+                        onClick = onEdit,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("edit_transaction_button_${trx.id}")
+                    ) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "Edit Transaksi",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(
                         onClick = onCancel,
                         modifier = Modifier.size(40.dp)

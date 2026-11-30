@@ -1890,14 +1890,18 @@ fun DepositStockDialog(
     onConfirm: (Int, Double, Double, String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var qtyText by remember { mutableStateOf("10") }
-    var sellingPriceText by remember { mutableStateOf(productDetail.product.sellingPrice.toInt().toString()) }
-    var sellerShareText by remember { mutableStateOf(productDetail.product.sellerShare.toInt().toString()) }
-    var notes by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var qtyText by remember(productDetail.product.id) { mutableStateOf("10") }
+    var sellingPriceText by remember(productDetail.product.id, productDetail.product.sellingPrice) {
+        mutableStateOf(productDetail.product.sellingPrice.toLong().toString())
+    }
+    var sellerShareText by remember(productDetail.product.id, productDetail.product.sellerShare) {
+        mutableStateOf(productDetail.product.sellerShare.toLong().toString())
+    }
+    var notes by remember(productDetail.product.id) { mutableStateOf("") }
+    var error by remember(productDetail.product.id) { mutableStateOf<String?>(null) }
 
     val isSellerLeave = productDetail.seller.status == SellerStatus.LIBUR
-    var allowLeaveDeposit by remember { mutableStateOf(false) }
+    var allowLeaveDeposit by remember(productDetail.product.id) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2182,20 +2186,24 @@ fun EditSellerDialog(
     onConfirm: (Seller) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var name by remember { mutableStateOf(seller.name) }
-    var wa by remember { mutableStateOf(seller.whatsappNumber) }
-    var address by remember { mutableStateOf(seller.address) }
-    var notes by remember { mutableStateOf(seller.notes) }
-    var useCustomFee by remember { mutableStateOf(seller.customAdminFeeType != null) }
-    var customFeeType by remember { mutableStateOf(seller.customAdminFeeType ?: appSettings.adminFeeType) }
-    var customFeeValueText by remember {
+    var name by remember(seller.id, seller.name) { mutableStateOf(seller.name) }
+    var wa by remember(seller.id, seller.whatsappNumber) { mutableStateOf(seller.whatsappNumber) }
+    var address by remember(seller.id, seller.address) { mutableStateOf(seller.address) }
+    var notes by remember(seller.id, seller.notes) { mutableStateOf(seller.notes) }
+    var useCustomFee by remember(seller.id, seller.customAdminFeeType) {
+        mutableStateOf(seller.customAdminFeeType != null)
+    }
+    var customFeeType by remember(seller.id, seller.customAdminFeeType, appSettings.adminFeeType) {
+        mutableStateOf(seller.customAdminFeeType ?: appSettings.adminFeeType)
+    }
+    var customFeeValueText by remember(seller.id, seller.customAdminFeeValue, appSettings.adminFeeValue) {
         mutableStateOf(
             (seller.customAdminFeeValue ?: appSettings.adminFeeValue).let {
                 if (it % 1.0 == 0.0) it.toLong().toString() else it.toString()
             }
         )
     }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(seller.id) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2338,16 +2346,20 @@ fun EditProductDialog(
     onDismiss: () -> Unit
 ) {
     val lapakColors = LocalLapakColors.current
-    var name by remember { mutableStateOf(product.name) }
-    var category by remember { mutableStateOf(product.category) }
-    var unit by remember { mutableStateOf(product.unit) }
-    var sellingPriceText by remember { mutableStateOf(product.sellingPrice.toLong().toString()) }
-    var sellerShareText by remember { mutableStateOf(product.sellerShare.toLong().toString()) }
-    var commissionText by remember {
+    var name by remember(product.id, product.name) { mutableStateOf(product.name) }
+    var category by remember(product.id, product.category) { mutableStateOf(product.category) }
+    var unit by remember(product.id, product.unit) { mutableStateOf(product.unit) }
+    var sellingPriceText by remember(product.id, product.sellingPrice) {
+        mutableStateOf(product.sellingPrice.toLong().toString())
+    }
+    var sellerShareText by remember(product.id, product.sellerShare) {
+        mutableStateOf(product.sellerShare.toLong().toString())
+    }
+    var commissionText by remember(product.id, product.sellingPrice, product.sellerShare) {
         mutableStateOf((product.sellingPrice - product.sellerShare).coerceAtLeast(0.0).toLong().toString())
     }
-    var autoRecalcOnPriceChange by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var autoRecalcOnPriceChange by remember(product.id) { mutableStateOf(false) }
+    var error by remember(product.id) { mutableStateOf<String?>(null) }
 
     val (activeFeeType, activeFeeValue) = remember(seller, appSettings) {
         AdminFeeCalculator.resolveEffectiveFee(seller, appSettings)
@@ -2930,4 +2942,316 @@ fun SellerStockDetailDialog(
         }
     }
 }
+
+// 14. EDIT TRANSAKSI KASIR (METODE BAYAR, UANG DITERIMA, & KUANTITAS ITEM)
+@Composable
+fun EditTransactionDialog(
+    transaction: LapakTransaction,
+    items: List<TransactionItem>,
+    allProductsWithDetails: List<ProductDetailItem>,
+    onConfirm: (paymentMethod: String, cashReceived: Double, updatedQuantities: Map<Long, Int>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val lapakColors = LocalLapakColors.current
+    val itemsKey = remember(items) { items.map { it.id to it.quantity } }
+
+    var paymentMethod by remember(transaction.id, transaction.paymentMethod) {
+        mutableStateOf(transaction.paymentMethod.ifBlank { "Tunai" })
+    }
+    var quantitiesMap by remember(transaction.id, itemsKey) {
+        mutableStateOf(items.associate { it.id to it.quantity })
+    }
+    var cashReceivedText by remember(transaction.id, transaction.cashReceived) {
+        mutableStateOf(transaction.cashReceived.toLong().toString())
+    }
+    var error by remember(transaction.id) { mutableStateOf<String?>(null) }
+
+    val availableStockByProductId = remember(allProductsWithDetails) {
+        allProductsWithDetails.associate { it.product.id to it.currentStock }
+    }
+
+    val newTotalAmount = items.sumOf { item ->
+        val qty = quantitiesMap[item.id] ?: item.quantity
+        qty * item.unitPrice
+    }
+    val newTotalItemsCount = items.sumOf { item ->
+        quantitiesMap[item.id] ?: item.quantity
+    }
+    val parsedCash = cashReceivedText.toDoubleOrNull() ?: 0.0
+    val effectiveCash = if (paymentMethod == "Tunai") parsedCash else newTotalAmount
+    val projectedChange = (effectiveCash - newTotalAmount).coerceAtLeast(0.0)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = "Edit Transaksi Kasir",
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = transaction.transactionNumber,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Metode Pembayaran",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Tunai", "QRIS", "Transfer").forEach { method ->
+                        FilterChip(
+                            selected = paymentMethod == method,
+                            onClick = {
+                                paymentMethod = method
+                                error = null
+                            },
+                            label = { Text(method, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier.testTag("edit_trx_method_$method")
+                        )
+                    }
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Item Transaksi (Stok Otomatis Disesuaikan)",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+
+                if (items.isEmpty()) {
+                    Text(
+                        text = "Memuat daftar item...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    items.forEach { item ->
+                        val currentQty = quantitiesMap[item.id] ?: item.quantity
+                        val extraAvailable = availableStockByProductId[item.productId] ?: 0
+                        val maxAllowedQty = if (item.productId > 0L) item.quantity + extraAvailable else item.quantity + 999
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, lapakColors.cardBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = item.productName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (currentQty == 0) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${item.sellerName} • ${LapakViewModel.formatRupiah(item.unitPrice)}/${item.unit}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (currentQty == 0) "Akan dihapus dari transaksi"
+                                        else "Subtotal: ${LapakViewModel.formatRupiah(currentQty * item.unitPrice)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (currentQty == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                    )
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            if (currentQty > 0) {
+                                                quantitiesMap = quantitiesMap.toMutableMap().apply {
+                                                    put(item.id, currentQty - 1)
+                                                }
+                                                error = null
+                                            }
+                                        },
+                                        enabled = currentQty > 0,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("edit_trx_qty_minus_${item.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.RemoveCircleOutline,
+                                            contentDescription = "Kurangi Qty",
+                                            tint = if (currentQty > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline
+                                        )
+                                    }
+
+                                    Text(
+                                        text = "$currentQty",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.widthIn(min = 24.dp),
+                                        textAlign = TextAlign.Center
+                                    )
+
+                                    IconButton(
+                                        onClick = {
+                                            if (currentQty < maxAllowedQty) {
+                                                quantitiesMap = quantitiesMap.toMutableMap().apply {
+                                                    put(item.id, currentQty + 1)
+                                                }
+                                                error = null
+                                            } else {
+                                                error = "Stok maksimal untuk ${item.productName} sudah tercapai"
+                                            }
+                                        },
+                                        enabled = currentQty < maxAllowedQty,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("edit_trx_qty_plus_${item.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.AddCircleOutline,
+                                            contentDescription = "Tambah Qty",
+                                            tint = if (currentQty < maxAllowedQty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (paymentMethod == "Tunai") {
+                    OutlinedTextField(
+                        value = cashReceivedText,
+                        onValueChange = { newVal ->
+                            cashReceivedText = newVal.filter { it.isDigit() }
+                            error = null
+                        },
+                        label = { Text("Uang Diterima (Rp)") },
+                        trailingIcon = {
+                            TextButton(
+                                onClick = {
+                                    cashReceivedText = newTotalAmount.toLong().toString()
+                                    error = null
+                                }
+                            ) {
+                                Text("Pas", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_trx_cash_input"),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                }
+
+                Surface(
+                    color = lapakColors.omzetCardBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, lapakColors.omzetCardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Total Baru ($newTotalItemsCount item)", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = LapakViewModel.formatRupiah(newTotalAmount),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = lapakColors.omzetCardAccent
+                            )
+                        }
+                        if (paymentMethod == "Tunai") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Kembalian", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = LapakViewModel.formatRupiah(projectedChange),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (parsedCash < newTotalAmount) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (error != null) {
+                    Text(
+                        text = error!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (items.isEmpty()) {
+                        error = "Item transaksi belum selesai dimuat"
+                        return@Button
+                    }
+                    if (newTotalItemsCount <= 0) {
+                        error = "Minimal 1 item harus tersisa. Gunakan tombol Batalkan untuk membatalkan transaksi."
+                        return@Button
+                    }
+                    if (paymentMethod == "Tunai" && parsedCash < newTotalAmount) {
+                        error = "Uang diterima kurang dari total baru (${LapakViewModel.formatRupiah(newTotalAmount)})"
+                        return@Button
+                    }
+                    onConfirm(
+                        paymentMethod,
+                        if (paymentMethod == "Tunai") parsedCash else newTotalAmount,
+                        quantitiesMap
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier.testTag("edit_transaction_save_button")
+            ) {
+                Text("Simpan Perubahan")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
+        }
+    )
+}
+
 
