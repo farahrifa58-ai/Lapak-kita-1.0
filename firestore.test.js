@@ -309,76 +309,43 @@ test("Activation codes (Max 2 Devices): 1st claim -> 2nd HP append succeeds -> 3
   );
 });
 
-test("Users profile Multi-Device Lock (Max 2 HP): 1st & 2nd HP allowed, 3rd HP & overwrite blocked, admin reset works", async () => {
-  const devDb = testEnv
-    .authenticatedContext("dev_uid_1", {
-      email: "rendykurniawan0311@gmail.com",
-      email_verified: true,
-    })
-    .firestore();
+test("Users profile (Open Multi-Device Access): auto-create without licenseCode, unlimited devices allowed, cross-user blocked", async () => {
   const userADb = testEnv.authenticatedContext(ADMIN_A).firestore();
   const userBDb = testEnv.authenticatedContext(ADMIN_B).firestore();
   const publicDb = testEnv.unauthenticatedContext().firestore();
   const now = new Date(Date.now() - 3000);
 
-  // Create profile on HP #1 (Kasir)
+  // New user creates users/{uid} directly with active=true & isActivated=true (NO licenseCode or device IDs required)
   await assertSucceeds(
     userADb.collection("users").doc(ADMIN_A).set({
       userId: ADMIN_A,
       email: "toko.bu.sari@gmail.com",
       businessName: "Lapak Bu Sari",
-      licenseCode: "RAFDEV-8K4M-2P9Q",
-      registeredDeviceId: "AND-HP11111111",
-      registeredDeviceIds: ["AND-HP11111111"],
       active: true,
+      isActivated: true,
       createdAt: now,
       updatedAt: now,
     })
   );
 
+  // Unauthenticated & cross-user reads/writes are still strictly denied
   await assertFails(publicDb.collection("users").doc(ADMIN_A).get());
   await assertFails(userBDb.collection("users").doc(ADMIN_A).get());
-
-  // HP #2 (Owner) logs in and appends itself -> SUCCEEDS (2/2)
-  await assertSucceeds(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-HP11111111",
-      registeredDeviceIds: ["AND-HP11111111", "AND-HP22222222"],
+  await assertFails(
+    userBDb.collection("users").doc(ADMIN_A).update({
+      businessName: "Hacked",
       updatedAt: new Date(Date.now() - 1000),
     })
   );
 
-  // HP #3 tries to append a 3rd device -> BLOCKED
-  await assertFails(
+  // User A can update businessName, active/isActivated, and 3+ devices freely without 2-device cap
+  await assertSucceeds(
     userADb.collection("users").doc(ADMIN_A).update({
+      businessName: "Lapak Bu Sari Baru",
       registeredDeviceIds: ["AND-HP11111111", "AND-HP22222222", "AND-HP33333333"],
-      updatedAt: new Date(Date.now() - 800),
-    })
-  );
-
-  // HP #3 tries to replace HP #2 -> BLOCKED
-  await assertFails(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceIds: ["AND-HP11111111", "AND-HP33333333"],
-      updatedAt: new Date(Date.now() - 700),
-    })
-  );
-
-  // License Admin resets registeredDeviceIds to [] and registeredDeviceId to ""
-  await assertSucceeds(
-    devDb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "",
-      registeredDeviceIds: [],
-      updatedAt: new Date(Date.now() - 400),
-    })
-  );
-
-  // Now User A can register a fresh HP #1!
-  await assertSucceeds(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-HP33333333",
-      registeredDeviceIds: ["AND-HP33333333"],
-      updatedAt: new Date(Date.now() - 200),
+      active: true,
+      isActivated: true,
+      updatedAt: new Date(Date.now() - 500),
     })
   );
 });
@@ -522,7 +489,7 @@ test("User-scoped real-time subcollections (vendors, transactions, expenses, set
   );
 });
 
-test("Legacy user auto-migration: single registeredDeviceId migrates cleanly to registeredDeviceIds [HP1, HP2] and blocks HP3", async () => {
+test("Legacy user profile: owner can update profile and activate freely without 2-device lock", async () => {
   const userADb = testEnv
     .authenticatedContext(ADMIN_A, {
       email: "toko.lama@gmail.com",
@@ -532,7 +499,7 @@ test("Legacy user auto-migration: single registeredDeviceId migrates cleanly to 
   const code = "LPK-LEGACY-001";
   const now = new Date(Date.now() - 5000);
 
-  // Seed legacy documents (only single registeredDeviceId, NO registeredDeviceIds array!)
+  // Seed legacy user profile (missing isActivated and registeredDeviceIds array)
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const adminFs = ctx.firestore();
     await adminFs.collection("users").doc(ADMIN_A).set({
@@ -545,87 +512,33 @@ test("Legacy user auto-migration: single registeredDeviceId migrates cleanly to 
       createdAt: now,
       updatedAt: now,
     });
-    await adminFs.collection("activation_codes").doc(code).set({
-      code,
-      status: "used",
-      usedByUid: ADMIN_A,
-      usedByEmail: "toko.lama@gmail.com",
-      registeredDeviceId: "AND-LEGACY-HP1",
-      updatedAt: now,
-    });
   });
 
-  // HP #2 CANNOT overwrite/drop legacy HP #1!
-  await assertFails(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-NEW-HP2",
-      registeredDeviceIds: ["AND-NEW-HP2"],
-      updatedAt: new Date(Date.now() - 2000),
-    })
-  );
-
-  // HP #2 migrates legacy doc directly by preserving HP #1 as device #1 and appending HP #2 -> SUCCEEDS!
+  // Owner can freely update active/isActivated and device list without 2-device blocking
   await assertSucceeds(
     userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-LEGACY-HP1",
-      registeredDeviceIds: ["AND-LEGACY-HP1", "AND-NEW-HP2"],
-      updatedAt: new Date(Date.now() - 1500),
-    })
-  );
-
-  // Matching migration on activation_codes/{code} -> SUCCEEDS!
-  await assertSucceeds(
-    userADb.collection("activation_codes").doc(code).update({
-      registeredDeviceId: "AND-LEGACY-HP1",
-      registeredDeviceIds: ["AND-LEGACY-HP1", "AND-NEW-HP2"],
-      updatedAt: new Date(Date.now() - 1400),
-    })
-  );
-
-  // HP #3 is now BLOCKED on both users/{uid} and activation_codes/{code}!
-  await assertFails(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-LEGACY-HP1",
+      active: true,
+      isActivated: true,
       registeredDeviceIds: ["AND-LEGACY-HP1", "AND-NEW-HP2", "AND-EXTRA-HP3"],
       updatedAt: new Date(Date.now() - 1000),
     })
   );
-  await assertFails(
-    userADb.collection("activation_codes").doc(code).update({
-      registeredDeviceId: "AND-LEGACY-HP1",
-      registeredDeviceIds: ["AND-LEGACY-HP1", "AND-NEW-HP2", "AND-EXTRA-HP3"],
-      updatedAt: new Date(Date.now() - 900),
-    })
-  );
 
-  // Also test legacy doc with empty registeredDeviceIds: [] + non-empty registeredDeviceId
+  // Also verify legacy doc without licenseCode or with empty device list can be activated freely
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const adminFs = ctx.firestore();
     await adminFs.collection("users").doc(ADMIN_A).set({
       email: "toko.lama@gmail.com",
       businessName: "Lapak Lama",
-      licenseCode: code,
-      registeredDeviceId: "AND-LEGACY-HP1",
-      registeredDeviceIds: [],
-      active: true,
+      active: false,
       updatedAt: now,
     });
   });
 
-  // Dropping HP #1 fails even when registeredDeviceIds started empty
-  await assertFails(
-    userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-NEW-HP2",
-      registeredDeviceIds: ["AND-NEW-HP2"],
-      updatedAt: new Date(Date.now() - 500),
-    })
-  );
-
-  // Preserving HP #1 + appending HP #2 succeeds!
   await assertSucceeds(
     userADb.collection("users").doc(ADMIN_A).update({
-      registeredDeviceId: "AND-LEGACY-HP1",
-      registeredDeviceIds: ["AND-LEGACY-HP1", "AND-NEW-HP2"],
+      active: true,
+      isActivated: true,
       updatedAt: new Date(Date.now() - 400),
     })
   );

@@ -630,7 +630,7 @@ fun SettingsScreen(
                             !isOnline -> "Menunggu koneksi internet..."
                             pendingSync -> "Menunggu sinkronisasi..."
                             lastCloudSyncAt != null -> "Terakhir tersinkronisasi: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
-                            else -> "$clampedDevices/2 HP • Auto-Backup aktif"
+                            else -> "Multi-Perangkat • Auto-Backup aktif"
                         }
                         SettingsMenuRowCard(
                             title = "Status Akun & Sinkronisasi Cloud",

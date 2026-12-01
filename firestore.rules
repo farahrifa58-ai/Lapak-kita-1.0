@@ -162,10 +162,9 @@ service cloud.firestore {
       return (!('userId' in data) || (data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128)) &&
              data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
              data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120 &&
-             isValidActivationCodeId(data.licenseCode) &&
-             data.registeredDeviceId is string &&
-             (data.registeredDeviceId == '' || isValidDeviceId(data.registeredDeviceId)) &&
-             (!('registeredDeviceIds' in data) || isValidDeviceIdList(data.registeredDeviceIds)) &&
+             (!('licenseCode' in data) || (data.licenseCode is string && data.licenseCode.size() <= 48)) &&
+             (!('registeredDeviceId' in data) || (data.registeredDeviceId is string && data.registeredDeviceId.size() <= 128)) &&
+             (!('registeredDeviceIds' in data) || (data.registeredDeviceIds is list && data.registeredDeviceIds.size() <= 50)) &&
              data.active is bool &&
              (!('isActivated' in data) || data.isActivated is bool) &&
              (!('autoClosingEnabled' in data) || data.autoClosingEnabled is bool) &&
@@ -577,43 +576,38 @@ service cloud.firestore {
                         ]));
     }
 
-    // --- 5. USERS & USER-SCOPED REAL-TIME SUBCOLLECTIONS (MAX 2 DEVICES) ---
+    // --- 5. USERS & USER-SCOPED REAL-TIME SUBCOLLECTIONS (OPEN MULTI-DEVICE ACCESS) ---
     match /users/{userId} {
       allow get: if (isSignedIn() && request.auth.uid == userId) || isLicenseDeveloper();
       allow list: if isLicenseDeveloper();
 
       allow create: if isSignedIn() &&
                        request.auth.uid == userId &&
-                       incoming().userId == request.auth.uid &&
+                       (!('userId' in incoming()) || incoming().userId == request.auth.uid) &&
                        incoming().active == true &&
+                       (!('isActivated' in incoming()) || incoming().isActivated == true) &&
                        incoming().keys().hasAll([
-                         'userId', 'email', 'businessName', 'licenseCode',
-                         'registeredDeviceId', 'registeredDeviceIds', 'active', 'createdAt', 'updatedAt'
+                         'email', 'businessName', 'active', 'createdAt', 'updatedAt'
                        ]) &&
                        incoming().keys().hasOnly([
                          'userId', 'email', 'businessName', 'licenseCode',
                          'registeredDeviceId', 'registeredDeviceIds', 'active', 'isActivated',
+                         'autoClosingEnabled', 'autoClosingHour', 'autoClosingMinute',
+                         'autoClosingLeftoverMode', 'lastClosedDate',
+                         'cashierShowOmzet', 'cashierShowProfit', 'cashierShowExpenses',
                          'createdAt', 'updatedAt'
                        ]) &&
                        isValidUserProfile(incoming()) &&
-                       isValidDeviceId(incoming().registeredDeviceId) &&
-                       isValidDeviceIdList(incoming().registeredDeviceIds) &&
-                       incoming().registeredDeviceIds.size() >= 1 &&
-                       incoming().registeredDeviceIds.size() <= 2 &&
-                       incoming().registeredDeviceId in incoming().registeredDeviceIds &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
 
-      // Multi-Device Lock (Max 2 HP) enforced server-side:
-      // User can append up to 2 unique devices, never remove/overwrite existing ones or add a 3rd.
-      // License Developer can freely reset registeredDeviceIds to [] / registeredDeviceId to "".
+      // Signed-in user can freely update their own business profile & app settings
+      // from any device without license-code or 2-device restrictions.
       allow update: if isLicenseDeveloper() ||
                        (isSignedIn() &&
                         request.auth.uid == userId &&
                         isValidUserProfile(incoming()) &&
                         (!('userId' in existing()) || incoming().userId == existing().userId) &&
-                        (!('licenseCode' in existing()) || existing().licenseCode == '' || existing().licenseCode == 'RESTORED-ACTIVE' || incoming().licenseCode == existing().licenseCode) &&
-                        (!('active' in existing()) || incoming().active == existing().active) &&
                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -623,10 +617,7 @@ service cloud.firestore {
                           'autoClosingLeftoverMode', 'lastClosedDate',
                           'cashierShowOmzet', 'cashierShowProfit', 'cashierShowExpenses',
                           'updatedAt'
-                        ]) &&
-                        (!('registeredDeviceIds' in incoming()) ||
-                          (isValidDeviceListGrowth(existingDeviceList(existing()), incoming().registeredDeviceIds) &&
-                           (incoming().registeredDeviceId == '' || incoming().registeredDeviceId in incoming().registeredDeviceIds))));
+                        ]));
 
       allow delete: if isLicenseDeveloper();
 

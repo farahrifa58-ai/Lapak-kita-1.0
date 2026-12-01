@@ -3,8 +3,6 @@ package com.example.ui.auth
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,25 +39,19 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.config.LicenseStorage
 import com.example.data.firebase.ActivationAuthRepository
-import com.example.data.firebase.CodeAvailabilityResult
-import com.example.data.firebase.DeviceAutoRestoreHint
 import com.example.data.firebase.EmailAuthResult
-import com.example.data.firebase.LoginDeviceCheckResult
 import com.example.data.firebase.UserProfileDoc
 import com.example.ui.components.NeuCard
-import com.example.ui.components.NeuIconBadge
 import com.example.ui.components.neuExtruded
 import com.example.ui.components.neuInset
 import com.example.ui.theme.LocalLapakColors
@@ -69,14 +61,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * Step 1 — Clean Google Sign-In Gate (Soft UI / Neumorphism).
+ * Clean Sign-In & Registration Screen (Google Sign-In + Email & Password).
  *
- * - Displays a single primary button "Masuk dengan Akun Google" with the Google "G" emblem.
- * - Uses native Android Jetpack Credential Manager (`GoogleAuthHelper.signInWithGoogle`).
- * - Existing active user + matching/empty `registeredDeviceId` -> enters Dashboard directly.
- * - Existing active user + mismatched `registeredDeviceId` -> signs out & pins red `authError`.
- * - New Google account (not in `users/{uid}`) -> routes smoothly to `CompleteActivationScreen`
- *   WITHOUT signing out so the user only needs to enter Business Name & Activation Code.
+ * Upon successful authentication (Google or Email/Password), automatically creates or loads
+ * `users/{uid}` with `active = true` and `isActivated = true` and routes straight to Dashboard.
  */
 @Composable
 fun AuthScreen(
@@ -85,8 +73,6 @@ fun AuthScreen(
     authError: String?,
     onSetAuthError: (String?) -> Unit,
     onAuthFlowRunningChange: (Boolean) -> Unit,
-    autoRestoreHint: DeviceAutoRestoreHint? = null,
-    onRequireActivation: (uid: String, email: String, displayName: String) -> Unit,
     onAuthenticated: (UserProfileDoc) -> Unit
 ) {
     val context = LocalContext.current
@@ -105,75 +91,33 @@ fun AuthScreen(
         val fbUser = Firebase.auth.currentUser
         if (fbUser == null) {
             onSetAuthError(
-                "[Sesi Kosong] Login Google selesai namun sesi Firebase Auth tidak ditemukan. Silakan coba lagi."
+                "[Sesi Kosong] Login selesai namun sesi Firebase Auth tidak ditemukan. Silakan coba lagi."
             )
             return
         }
 
         val email = fbUser.email?.trim().orEmpty()
         val displayName = fbUser.displayName?.trim().orEmpty()
-        statusStep = "Memeriksa status akun & perangkat..."
+        statusStep = "Menyiapkan profil usaha & Dashboard..."
 
-        when (
-            val check = activationAuthRepository.verifySingleDeviceOnLogin(
-                uid = fbUser.uid,
-                email = email,
-                currentDeviceId = currentDeviceId
-            )
-        ) {
-            is LoginDeviceCheckResult.Allowed -> {
-                licenseStorage.saveOfflineSession(
-                    uid = check.profile.userId,
-                    email = check.profile.email,
-                    businessName = check.profile.businessName,
-                    licenseCode = check.profile.licenseCode,
-                    deviceId = currentDeviceId,
-                    connectedDevicesCount = check.profile.connectedDevicesCount,
-                    isOwnerDevice = check.profile.isOwnerDevice(currentDeviceId),
-                    active = true
-                )
-                onSetAuthError(null)
-                onAuthenticated(check.profile)
-            }
-            is LoginDeviceCheckResult.NotRegistered -> {
-                // Keep Google session active & route to Complete Activation screen!
-                onSetAuthError(null)
-                onRequireActivation(fbUser.uid, email, displayName)
-            }
-            is LoginDeviceCheckResult.BlockedOtherDevice -> {
-                GoogleAuthHelper.signOut(context)
-                licenseStorage.clearSession()
-                onSetAuthError(check.message)
-            }
-            is LoginDeviceCheckResult.InactiveAccount -> {
-                GoogleAuthHelper.signOut(context)
-                licenseStorage.clearSession()
-                onSetAuthError(check.message)
-            }
-            is LoginDeviceCheckResult.OfflineFallback -> {
-                val cached = licenseStorage.getOfflineSession(fbUser.uid)
-                if (cached != null && cached.uid == fbUser.uid) {
-                    onSetAuthError(null)
-                    onAuthenticated(
-                        UserProfileDoc(
-                            userId = cached.uid,
-                            email = cached.email,
-                            businessName = cached.businessName,
-                            licenseCode = cached.licenseCode,
-                            registeredDeviceId = cached.registeredDeviceId,
-                            active = true
-                        )
-                    )
-                } else {
-                    GoogleAuthHelper.signOut(context)
-                    onSetAuthError(
-                        check.message.ifBlank {
-                            "Tidak dapat terhubung ke server Firestore untuk memverifikasi akun. Pastikan koneksi internet aktif lalu coba lagi."
-                        }
-                    )
-                }
-            }
-        }
+        val profile = activationAuthRepository.ensureAndLoadUserProfile(
+            uid = fbUser.uid,
+            email = email,
+            displayName = displayName
+        )
+
+        licenseStorage.saveOfflineSession(
+            uid = profile.userId,
+            email = profile.email,
+            businessName = profile.businessName,
+            licenseCode = profile.licenseCode.ifBlank { "OPEN" },
+            deviceId = currentDeviceId,
+            connectedDevicesCount = 1,
+            isOwnerDevice = true,
+            active = true
+        )
+        onSetAuthError(null)
+        onAuthenticated(profile)
     }
 
     val googleSignInLauncher = rememberLauncherForActivityResult(
@@ -428,47 +372,11 @@ fun AuthScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Masuk dengan akun Google atau Email & Password untuk membuka Dashboard atau mengaktifkan lisensi baru.",
+                            text = "Masuk atau daftar dengan akun Google maupun Email & Password untuk langsung membuka Dashboard Lapak Kita.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
-
-                        // Auto-Restore Device Detected Banner (same HP after reinstall)
-                        if (autoRestoreHint != null) {
-                            Spacer(Modifier.height(16.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(lapakColors.omzetCardBg)
-                                    .padding(12.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.Top) {
-                                    Icon(
-                                        imageVector = Icons.Default.VerifiedUser,
-                                        contentDescription = null,
-                                        tint = lapakColors.omzetCardAccent,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Perangkat Ini Sudah Terdaftar",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = lapakColors.omzetCardAccent
-                                        )
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = "Pilih akun Google ${autoRestoreHint.emailHint} (${autoRestoreHint.businessName.ifBlank { "Lapak Kita" }}) untuk langsung masuk tanpa kode aktivasi lagi.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                            }
-                        }
 
                         // Persistent Red Alert Box pinned above the Google Sign-In button
                         if (!authError.isNullOrBlank()) {
@@ -783,7 +691,7 @@ fun AuthScreen(
                                 )
                                 AuthFeatureRow(
                                     icon = Icons.Default.Devices,
-                                    text = "Dukung hingga 2 HP Real-Time (Kasir & Owner) + Offline-First",
+                                    text = "Dukung Multi-Perangkat Real-Time (Kasir & Owner) + Offline-First",
                                     tint = lapakColors.omzetCardAccent
                                 )
                             }
@@ -792,472 +700,6 @@ fun AuthScreen(
                 }
 
                 Spacer(Modifier.height(18.dp))
-
-                Text(
-                    text = "By Rafline Dev",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
-                )
-            }
-        }
-    }
-}
-
-/**
- * Step 2 — Lengkapi Aktivasi Akun (shown only for newly signed-in Google accounts not yet in `users/{uid}`).
- */
-@Composable
-fun CompleteActivationScreen(
-    uid: String,
-    email: String,
-    initialDisplayName: String,
-    activationAuthRepository: ActivationAuthRepository,
-    licenseStorage: LicenseStorage,
-    authError: String?,
-    onSetAuthError: (String?) -> Unit,
-    onAuthFlowRunningChange: (Boolean) -> Unit,
-    onSwitchAccount: () -> Unit,
-    onActivated: (UserProfileDoc) -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val lapakColors = LocalLapakColors.current
-    val currentDeviceId = remember { licenseStorage.getDeviceId() }
-
-    var businessName by remember(initialDisplayName) { mutableStateOf(initialDisplayName) }
-    var activationCode by remember { mutableStateOf("") }
-    var isLoading by remember { mutableStateOf(false) }
-    var statusStep by remember { mutableStateOf<String?>(null) }
-
-    // Keep authError pinned until user taps × or submits again (never auto-dismiss on IME/autofill edits)
-
-    fun openContactAdminEmail() {
-        val subject = Uri.encode("Pesan Kode Aktivasi Lapak Kita")
-        val body = Uri.encode(
-            "Halo Admin Rafline Dev,\n\n" +
-                "Saya ingin memesan Kode Aktivasi resmi aplikasi Lapak Kita.\n" +
-                "Email Google: ${email.ifBlank { "-" }}\n" +
-                "Nama Usaha / Pemilik: ${businessName.ifBlank { "-" }}\n\n" +
-                "Mohon informasi harga dan cara pembayarannya. Terima kasih!"
-        )
-        val intent = Intent(Intent.ACTION_SENDTO).apply {
-            data = Uri.parse("mailto:${LicenseStorage.DEVELOPER_EMAIL}?subject=$subject&body=$body")
-        }
-        runCatching {
-            context.startActivity(intent)
-        }.onFailure {
-            Toast.makeText(
-                context,
-                "Hubungi Admin via Email: ${LicenseStorage.DEVELOPER_EMAIL}",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    fun submitActivation() {
-        if (isLoading) return
-        val cleanBiz = businessName.trim()
-        val cleanCode = activationAuthRepository.normalizeCode(activationCode)
-
-        if (cleanBiz.isBlank()) {
-            onSetAuthError("Silakan isi Nama Usaha / Pemilik terlebih dahulu.")
-            return
-        }
-        if (cleanCode.length < 4) {
-            onSetAuthError("Masukkan Kode Aktivasi Pembelian yang valid (contoh: RAFDEV-XXXX-XXXX).")
-            return
-        }
-
-        scope.launch {
-            onSetAuthError(null)
-            isLoading = true
-            statusStep = "Memeriksa kode aktivasi..."
-            onAuthFlowRunningChange(true)
-
-            try {
-                // Step 1: Verify activation_codes/{code} is either "available" OR already bound to this same Google account
-                when (
-                    val codeCheck = activationAuthRepository.checkActivationCodeAvailable(
-                        rawCode = cleanCode,
-                        currentUid = uid,
-                        currentEmail = email
-                    )
-                ) {
-                    is CodeAvailabilityResult.InvalidOrUsed -> {
-                        onSetAuthError(codeCheck.message)
-                        return@launch
-                    }
-                    is CodeAvailabilityResult.NetworkError -> {
-                        onSetAuthError(codeCheck.message)
-                        return@launch
-                    }
-                    is CodeAvailabilityResult.Available,
-                    is CodeAvailabilityResult.OwnedByCurrentUser -> {
-                        val isReactivation = codeCheck is CodeAvailabilityResult.OwnedByCurrentUser
-                        val resolvedCode = when (codeCheck) {
-                            is CodeAvailabilityResult.Available -> codeCheck.normalizedCode
-                            is CodeAvailabilityResult.OwnedByCurrentUser -> codeCheck.normalizedCode
-                            else -> cleanCode
-                        }
-                        val resolvedBiz = if (codeCheck is CodeAvailabilityResult.OwnedByCurrentUser && codeCheck.businessName.isNotBlank()) {
-                            codeCheck.businessName
-                        } else {
-                            cleanBiz
-                        }
-
-                        // Step 2: Create/restore users/{uid} & link activation_codes/{code}
-                        statusStep = if (isReactivation) {
-                            "Memulihkan aktivasi akun Anda..."
-                        } else {
-                            "Mengaktifkan lisensi & mengunci perangkat..."
-                        }
-                        val regResult = activationAuthRepository.completeRegistrationWithCode(
-                            uid = uid,
-                            email = email,
-                            businessName = resolvedBiz,
-                            rawCode = resolvedCode,
-                            deviceId = currentDeviceId
-                        )
-
-                        regResult.fold(
-                            onSuccess = { profile ->
-                                licenseStorage.saveOfflineSession(
-                                    uid = profile.userId,
-                                    email = profile.email,
-                                    businessName = profile.businessName,
-                                    licenseCode = profile.licenseCode,
-                                    deviceId = currentDeviceId,
-                                    connectedDevicesCount = profile.connectedDevicesCount,
-                                    isOwnerDevice = profile.isOwnerDevice(currentDeviceId),
-                                    active = true
-                                )
-                                onSetAuthError(null)
-                                Toast.makeText(
-                                    context,
-                                    if (isReactivation) {
-                                        "Aktivasi akun berhasil dipulihkan! Selamat datang kembali."
-                                    } else {
-                                        "Aktivasi berhasil! Selamat datang di Lapak Kita."
-                                    },
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                onActivated(profile)
-                            },
-                            onFailure = { err ->
-                                onSetAuthError(
-                                    err.message ?: "Kode aktivasi tidak valid atau sudah pernah digunakan."
-                                )
-                            }
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                onSetAuthError(
-                    "[Kesalahan Aktivasi — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal memverifikasi kode aktivasi."}"
-                )
-            } finally {
-                isLoading = false
-                statusStep = null
-                onAuthFlowRunningChange(false)
-            }
-        }
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.systemBars),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 460.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(84.dp)
-                        .neuExtruded(
-                            cornerRadius = 22.dp,
-                            shadowOffset = 6.dp,
-                            blurRadius = 12.dp,
-                            surfaceColor = Color(0xFF194220)
-                        )
-                        .clip(RoundedCornerShape(22.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_lapak_logo),
-                        contentDescription = "Logo Lapak Kita",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                Text(
-                    text = "Lengkapi Aktivasi Akun",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Masukkan nama usaha dan kode aktivasi pembelian resmi untuk mulai memakai Lapak Kita.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(Modifier.height(18.dp))
-
-                NeuCard(
-                    cornerRadius = 22.dp,
-                    shadowOffset = 6.dp,
-                    blurRadius = 14.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp)
-                    ) {
-                        // Selected Google Account pill + Ganti Akun button
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .neuInset(cornerRadius = 14.dp, shadowOffset = 2.dp, blurRadius = 5.dp)
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    GoogleGLogo(size = 18.dp)
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Akun Masuk",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        text = email.ifBlank { "Akun Terhubung" },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Spacer(Modifier.width(6.dp))
-                                TextButton(
-                                    onClick = {
-                                        if (!isLoading) {
-                                            scope.launch {
-                                                onAuthFlowRunningChange(true)
-                                                GoogleAuthHelper.signOut(context)
-                                                licenseStorage.clearSession()
-                                                onSetAuthError(null)
-                                                onAuthFlowRunningChange(false)
-                                                onSwitchAccount()
-                                            }
-                                        }
-                                    },
-                                    enabled = !isLoading,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.testTag("switch_google_account_button")
-                                ) {
-                                    Text(
-                                        text = "Ganti Akun",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(16.dp))
-
-                        NeuInputField(
-                            label = "Nama Usaha / Pemilik",
-                            value = businessName,
-                            onValueChange = { businessName = it },
-                            placeholder = "Contoh: Lapak Kue Bu Sari",
-                            leadingIcon = Icons.Default.Storefront,
-                            enabled = !isLoading,
-                            keyboardOptions = KeyboardOptions(
-                                capitalization = KeyboardCapitalization.Words
-                            ),
-                            modifier = Modifier.testTag("activation_business_name_input")
-                        )
-
-                        Spacer(Modifier.height(12.dp))
-
-                        NeuInputField(
-                            label = "Kode Aktivasi Pembelian",
-                            value = activationCode,
-                            onValueChange = { raw ->
-                                activationCode = raw.uppercase().replace(" ", "").take(32)
-                            },
-                            placeholder = "RAFDEV-XXXX-XXXX",
-                            leadingIcon = Icons.Default.Key,
-                            isMonospace = true,
-                            enabled = !isLoading,
-                            keyboardOptions = KeyboardOptions(
-                                capitalization = KeyboardCapitalization.Characters
-                            ),
-                            modifier = Modifier.testTag("activation_code_input")
-                        )
-
-                        // Persistent Red Alert Box directly above submit button
-                        if (!authError.isNullOrBlank()) {
-                            Spacer(Modifier.height(14.dp))
-                            PersistentAuthErrorBanner(
-                                message = authError,
-                                onDismiss = { onSetAuthError(null) }
-                            )
-                        }
-
-                        Spacer(Modifier.height(18.dp))
-
-                        // Primary Button: Aktifkan Sekarang
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .neuExtruded(
-                                    cornerRadius = 16.dp,
-                                    shadowOffset = 5.dp,
-                                    blurRadius = 10.dp,
-                                    surfaceColor = MaterialTheme.colorScheme.primary
-                                )
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable(enabled = !isLoading) { submitActivation() }
-                                .padding(horizontal = 16.dp, vertical = 14.dp)
-                                .testTag("activate_now_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                if (isLoading) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        strokeWidth = 2.4.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.Verified,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                }
-                                Text(
-                                    text = if (isLoading) (statusStep ?: "Mengaktifkan...") else "Aktifkan Sekarang",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(12.dp))
-
-                        // Secondary Button: Beli Kode Aktivasi / Hubungi Admin
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .neuExtruded(
-                                    cornerRadius = 14.dp,
-                                    shadowOffset = 4.dp,
-                                    blurRadius = 8.dp
-                                )
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable(enabled = !isLoading) { openContactAdminEmail() }
-                                .padding(horizontal = 14.dp, vertical = 12.dp)
-                                .testTag("contact_admin_buy_code_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Email,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "Beli Kode Aktivasi / Hubungi Admin",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                ) {
-                    NeuIconBadge(
-                        accentColor = lapakColors.omzetCardAccent,
-                        size = 28.dp
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = lapakColors.omzetCardAccent,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Kode aktivasi hanya dimasukkan 1x untuk mengaktifkan lisensi permanen di perangkat ini.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-
-                Spacer(Modifier.height(10.dp))
 
                 Text(
                     text = "By Rafline Dev",

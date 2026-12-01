@@ -54,7 +54,7 @@ enum class SettingsSubPage(
     CADANGAN("Cadangan & Pemulihan", "Google Drive & ekspor/impor file JSON"),
     TEMA_BAHASA("Tema & Bahasa", "Tampilan terang/gelap & bahasa"),
     TUTORIAL("Tutorial & Panduan Penggunaan", "4 alur lengkap operasional lapak"),
-    AKUN_CLOUD("Status Akun & Sinkronisasi Cloud", "Akun Google, lisensi & perangkat 2 HP")
+    AKUN_CLOUD("Status Akun & Sinkronisasi Cloud", "Akun login, multi-perangkat & cadangan cloud")
 }
 
 @Composable
@@ -1697,39 +1697,20 @@ internal fun AccountCloudSyncSubPage(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Status Lisensi",
+                    text = "Status Akun",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Aktif Permanen",
+                    text = "Aktif (Multi-Perangkat)",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = lapakColors.omzetCardAccent
                 )
             }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Kode Lisensi Terdaftar",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = registeredLicenseCode?.ifBlank { "-" } ?: "-",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
         }
 
-        // Card 2: Status Perangkat Terhubung Real-Time (X / 2 HP) & Panduan
+        // Card 2: Status Sinkronisasi Multi-Perangkat & Auto-Backup
         SettingsSubPageCard {
             Surface(
                 color = lapakColors.omzetCardBg,
@@ -1752,14 +1733,14 @@ internal fun AccountCloudSyncSubPage(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Devices,
-                            contentDescription = "Perangkat Terhubung",
+                            contentDescription = "Sinkronisasi Multi-Perangkat",
                             tint = lapakColors.omzetCardAccent,
                             modifier = Modifier.size(22.dp)
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "Perangkat Terhubung: $clampedDevices / 2 HP",
+                                text = "Sinkronisasi Multi-Perangkat Aktif",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = lapakColors.omzetCardAccent
@@ -1853,7 +1834,7 @@ internal fun AccountCloudSyncSubPage(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Perangkat 1 berperan sebagai Owner (akses penuh). Perangkat 2 (login dengan akun Google yang sama) berperan sebagai Kasir/Karyawan — data omset, untung lapak, dan biaya operasional otomatis disembunyikan.",
+                        text = "Anda dapat masuk menggunakan akun Email atau Google yang sama di beberapa perangkat sekaligus (HP Owner & HP Kasir). Data produk, stok, transaksi, dan laporan tersinkronisasi otomatis secara real-time.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )

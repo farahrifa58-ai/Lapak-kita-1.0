@@ -58,17 +58,13 @@ import com.example.config.LicenseStorage
 import com.example.config.TrialManager
 import com.example.data.database.LapakDatabase
 import com.example.data.firebase.ActivationAuthRepository
-import com.example.data.firebase.DeviceAutoRestoreHint
 import com.example.data.firebase.FinancialSyncRepository
-import com.example.data.firebase.LoginDeviceCheckResult
 import com.example.data.firebase.VendorSyncRepository
 import com.example.data.model.ThemeMode
 import com.example.data.repository.LapakRepository
 import com.example.i18n.AppStrings
 import com.example.ui.auth.AuthScreen
-import com.example.ui.auth.CompleteActivationScreen
 import com.example.ui.auth.GoogleAuthHelper
-import com.example.ui.auth.GoogleSignInOutcome
 import com.example.ui.components.LucideIcons
 import com.example.ui.components.NeuCard
 import com.example.ui.components.QuickRoleSwitchDialog
@@ -92,14 +88,7 @@ import kotlinx.coroutines.launch
 
 private sealed class AccessGateState {
     data object Checking : AccessGateState()
-    data class RequireGoogleSignIn(
-        val autoRestoreHint: DeviceAutoRestoreHint? = null
-    ) : AccessGateState()
-    data class CompleteActivation(
-        val uid: String,
-        val email: String,
-        val displayName: String
-    ) : AccessGateState()
+    data object RequireSignIn : AccessGateState()
     data class Granted(
         val uid: String,
         val licenseCode: String,
@@ -126,25 +115,9 @@ class MainActivity : ComponentActivity() {
                     .build()
             }
         }
-        val fallbackLicenseDbs = buildList {
-            val legacyDbId = ActivationAuthRepository.LEGACY_LICENSE_DATABASE_ID
-            if (legacyDbId.isNotBlank() && legacyDbId != primaryDatabaseId) {
-                runCatching { FirebaseFirestore.getInstance(legacyDbId) }
-                    .getOrNull()
-                    ?.let { add(it) }
-            }
-            if (primaryDatabaseId != "(default)") {
-                runCatching { FirebaseFirestore.getInstance() }
-                    .getOrNull()
-                    ?.let { add(it) }
-            }
-        }
         val vendorSyncRepository = VendorSyncRepository(firestoreDb)
         val financialSyncRepository = FinancialSyncRepository(firestoreDb)
-        val activationAuthRepository = ActivationAuthRepository(
-            db = firestoreDb,
-            fallbackDbs = fallbackLicenseDbs
-        )
+        val activationAuthRepository = ActivationAuthRepository(db = firestoreDb)
 
         setContent {
             val context = LocalContext.current
@@ -180,7 +153,7 @@ class MainActivity : ComponentActivity() {
                     // immediately unmount the old session so all Firestore listeners & caches tear down first.
                     if (previousUid != null && latestUser?.uid != previousUid) {
                         gateState = if (latestUser == null) {
-                            AccessGateState.RequireGoogleSignIn()
+                            AccessGateState.RequireSignIn
                         } else {
                             AccessGateState.Checking
                         }
@@ -193,7 +166,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Startup Auto-Restore & Single Device Lock observer (Offline-First, strictly UID-isolated!)
+            // Startup session observer (Offline-First, strictly UID-isolated, direct to Dashboard!)
             LaunchedEffect(currentUser?.uid, isAuthActionRunning) {
                 if (isAuthActionRunning) return@LaunchedEffect
 
@@ -204,7 +177,7 @@ class MainActivity : ComponentActivity() {
                 val currentGate = gateState
                 if (currentGate is AccessGateState.Granted && currentGate.uid != fbUser?.uid) {
                     gateState = if (fbUser == null) {
-                        AccessGateState.RequireGoogleSignIn()
+                        AccessGateState.RequireSignIn
                     } else {
                         AccessGateState.Checking
                     }
@@ -213,139 +186,56 @@ class MainActivity : ComponentActivity() {
                 if (fbUser != null) {
                     val offlineSession = licenseStorage.getOfflineSession(fbUser.uid)
 
-                    // Already on CompleteActivation screen for this exact UID -> don't bounce!
-                    val existingState = gateState
-                    if (existingState is AccessGateState.CompleteActivation && existingState.uid == fbUser.uid) {
-                        return@LaunchedEffect
-                    }
-
-                    // 1. Offline-first instant entry if cached session matches this exact UID & device
+                    // 1. Offline-first instant entry if cached session matches this exact UID
                     if (offlineSession != null && offlineSession.uid == fbUser.uid) {
                         gateState = AccessGateState.Granted(
                             uid = fbUser.uid,
                             licenseCode = offlineSession.licenseCode,
                             businessName = offlineSession.businessName
                         )
-                        // Background online Single Device Lock check (does NOT block offline use)
-                        when (
-                            val onlineCheck = activationAuthRepository.verifySingleDeviceOnLogin(
-                                uid = fbUser.uid,
-                                email = fbUser.email.orEmpty(),
-                                currentDeviceId = deviceId
-                            )
-                        ) {
-                            is LoginDeviceCheckResult.Allowed -> {
-                                licenseStorage.saveOfflineSession(
-                                    uid = onlineCheck.profile.userId,
-                                    email = onlineCheck.profile.email,
-                                    businessName = onlineCheck.profile.businessName,
-                                    licenseCode = onlineCheck.profile.licenseCode,
-                                    deviceId = deviceId,
-                                    connectedDevicesCount = onlineCheck.profile.connectedDevicesCount,
-                                    isOwnerDevice = onlineCheck.profile.isOwnerDevice(deviceId),
-                                    active = true
-                                )
-                                gateState = AccessGateState.Granted(
-                                    uid = onlineCheck.profile.userId,
-                                    licenseCode = onlineCheck.profile.licenseCode,
-                                    businessName = onlineCheck.profile.businessName
-                                )
-                            }
-                            is LoginDeviceCheckResult.BlockedOtherDevice -> {
-                                authError = onlineCheck.message
-                                gateState = AccessGateState.RequireGoogleSignIn()
-                                licenseStorage.clearSession(fbUser.uid)
-                                GoogleAuthHelper.signOut(context)
-                            }
-                            is LoginDeviceCheckResult.InactiveAccount -> {
-                                authError = onlineCheck.message
-                                gateState = AccessGateState.RequireGoogleSignIn()
-                                licenseStorage.clearSession(fbUser.uid)
-                                GoogleAuthHelper.signOut(context)
-                            }
-                            is LoginDeviceCheckResult.NotRegistered -> {
-                                licenseStorage.clearSession(fbUser.uid)
-                                gateState = AccessGateState.CompleteActivation(
-                                    uid = fbUser.uid,
-                                    email = fbUser.email.orEmpty(),
-                                    displayName = fbUser.displayName.orEmpty()
-                                )
-                            }
-                            is LoginDeviceCheckResult.OfflineFallback -> Unit // Stay gracefully in offline mode!
-                        }
+                        // Background sync of users/{uid} profile (never blocks or signs out)
+                        val syncedProfile = activationAuthRepository.ensureAndLoadUserProfile(
+                            uid = fbUser.uid,
+                            email = fbUser.email.orEmpty(),
+                            displayName = fbUser.displayName.orEmpty()
+                        )
+                        licenseStorage.saveOfflineSession(
+                            uid = syncedProfile.userId,
+                            email = syncedProfile.email,
+                            businessName = syncedProfile.businessName,
+                            licenseCode = syncedProfile.licenseCode.ifBlank { "OPEN" },
+                            deviceId = deviceId,
+                            connectedDevicesCount = 1,
+                            isOwnerDevice = offlineSession.isOwnerDevice,
+                            active = true
+                        )
                     } else {
-                        // Existing Google Auth session without local cache -> verify users/{uid}
+                        // Signed-in Firebase user without local cache -> ensure users/{uid} & open Dashboard directly
                         gateState = AccessGateState.Checking
-                        when (
-                            val onlineCheck = activationAuthRepository.verifySingleDeviceOnLogin(
-                                uid = fbUser.uid,
-                                email = fbUser.email.orEmpty(),
-                                currentDeviceId = deviceId
-                            )
-                        ) {
-                            is LoginDeviceCheckResult.Allowed -> {
-                                licenseStorage.saveOfflineSession(
-                                    uid = onlineCheck.profile.userId,
-                                    email = onlineCheck.profile.email,
-                                    businessName = onlineCheck.profile.businessName,
-                                    licenseCode = onlineCheck.profile.licenseCode,
-                                    deviceId = deviceId,
-                                    connectedDevicesCount = onlineCheck.profile.connectedDevicesCount,
-                                    isOwnerDevice = onlineCheck.profile.isOwnerDevice(deviceId),
-                                    active = true
-                                )
-                                authError = null
-                                gateState = AccessGateState.Granted(
-                                    uid = onlineCheck.profile.userId,
-                                    licenseCode = onlineCheck.profile.licenseCode,
-                                    businessName = onlineCheck.profile.businessName
-                                )
-                            }
-                            is LoginDeviceCheckResult.NotRegistered -> {
-                                authError = null
-                                gateState = AccessGateState.CompleteActivation(
-                                    uid = fbUser.uid,
-                                    email = fbUser.email.orEmpty(),
-                                    displayName = fbUser.displayName.orEmpty()
-                                )
-                            }
-                            is LoginDeviceCheckResult.BlockedOtherDevice -> {
-                                authError = onlineCheck.message
-                                gateState = AccessGateState.RequireGoogleSignIn()
-                                licenseStorage.clearSession(fbUser.uid)
-                                GoogleAuthHelper.signOut(context)
-                            }
-                            is LoginDeviceCheckResult.InactiveAccount -> {
-                                authError = onlineCheck.message
-                                gateState = AccessGateState.RequireGoogleSignIn()
-                                licenseStorage.clearSession(fbUser.uid)
-                                GoogleAuthHelper.signOut(context)
-                            }
-                            is LoginDeviceCheckResult.OfflineFallback -> {
-                                authError = onlineCheck.message.ifBlank {
-                                    "Perlu koneksi internet untuk memverifikasi akun Google pertama kali."
-                                }
-                                gateState = AccessGateState.RequireGoogleSignIn()
-                                GoogleAuthHelper.signOut(context)
-                            }
-                        }
+                        val profile = activationAuthRepository.ensureAndLoadUserProfile(
+                            uid = fbUser.uid,
+                            email = fbUser.email.orEmpty(),
+                            displayName = fbUser.displayName.orEmpty()
+                        )
+                        licenseStorage.saveOfflineSession(
+                            uid = profile.userId,
+                            email = profile.email,
+                            businessName = profile.businessName,
+                            licenseCode = profile.licenseCode.ifBlank { "OPEN" },
+                            deviceId = deviceId,
+                            connectedDevicesCount = 1,
+                            isOwnerDevice = true,
+                            active = true
+                        )
+                        authError = null
+                        gateState = AccessGateState.Granted(
+                            uid = profile.userId,
+                            licenseCode = profile.licenseCode,
+                            businessName = profile.businessName
+                        )
                     }
                 } else {
-                    // Already showing Google Sign-In gate? Keep it mounted with its persistent authError!
-                    if (gateState is AccessGateState.RequireGoogleSignIn) {
-                        return@LaunchedEffect
-                    }
-
-                    // Initial startup with no Auth session -> check device_registry for same-HP Auto-Restore!
-                    gateState = AccessGateState.Checking
-                    val hint = activationAuthRepository.lookupDeviceRegistration(deviceId)
-                    if (hint != null) {
-                        when (GoogleAuthHelper.attemptAutoSignIn(context)) {
-                            is GoogleSignInOutcome.Success -> return@LaunchedEffect
-                            else -> Unit
-                        }
-                    }
-                    gateState = AccessGateState.RequireGoogleSignIn(autoRestoreHint = hint)
+                    gateState = AccessGateState.RequireSignIn
                 }
             }
 
@@ -376,7 +266,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     Spacer(Modifier.height(14.dp))
                                     Text(
-                                        text = "Memeriksa sesi & lisensi perangkat...",
+                                        text = "Memuat sesi akun...",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -384,7 +274,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    is AccessGateState.RequireGoogleSignIn -> {
+                    is AccessGateState.RequireSignIn -> {
                         LapakKitaTheme(darkTheme = systemDark, darkHeader = false) {
                             AuthScreen(
                                 activationAuthRepository = activationAuthRepository,
@@ -392,41 +282,7 @@ class MainActivity : ComponentActivity() {
                                 authError = authError,
                                 onSetAuthError = { authError = it },
                                 onAuthFlowRunningChange = { isAuthActionRunning = it },
-                                autoRestoreHint = state.autoRestoreHint,
-                                onRequireActivation = { uid, email, displayName ->
-                                    gateState = AccessGateState.CompleteActivation(
-                                        uid = uid,
-                                        email = email,
-                                        displayName = displayName
-                                    )
-                                },
                                 onAuthenticated = { profile ->
-                                    authError = null
-                                    gateState = AccessGateState.Granted(
-                                        uid = profile.userId,
-                                        licenseCode = profile.licenseCode,
-                                        businessName = profile.businessName
-                                    )
-                                }
-                            )
-                        }
-                    }
-                    is AccessGateState.CompleteActivation -> {
-                        LapakKitaTheme(darkTheme = systemDark, darkHeader = false) {
-                            CompleteActivationScreen(
-                                uid = state.uid,
-                                email = state.email,
-                                initialDisplayName = state.displayName,
-                                activationAuthRepository = activationAuthRepository,
-                                licenseStorage = licenseStorage,
-                                authError = authError,
-                                onSetAuthError = { authError = it },
-                                onAuthFlowRunningChange = { isAuthActionRunning = it },
-                                onSwitchAccount = {
-                                    authError = null
-                                    gateState = AccessGateState.RequireGoogleSignIn()
-                                },
-                                onActivated = { profile ->
                                     authError = null
                                     gateState = AccessGateState.Granted(
                                         uid = profile.userId,
@@ -499,7 +355,7 @@ class MainActivity : ComponentActivity() {
                                             licenseStorage.clearSession(uidToTearDown)
                                             // 3. Immediately unmount AuthenticatedAppShell (triggers onDispose -> clear store & close DB)
                                             authError = null
-                                            gateState = AccessGateState.RequireGoogleSignIn()
+                                            gateState = AccessGateState.RequireSignIn
                                             // 4. Sign out from Firebase Auth & Android Credential Manager
                                             GoogleAuthHelper.signOut(context)
                                         } finally {

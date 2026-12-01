@@ -116,7 +116,7 @@ class LicenseStorage(context: Context) {
     ) {
         val cleanUid = uid.trim()
         if (cleanUid.isBlank()) return
-        val normalizedCode = licenseCode.trim().uppercase()
+        val normalizedCode = licenseCode.trim().uppercase().ifBlank { "OPEN" }
         val seal = computeSessionSeal(cleanUid, normalizedCode, deviceId)
         val uPrefs = userSessionPrefs(cleanUid)
 
@@ -126,7 +126,7 @@ class LicenseStorage(context: Context) {
             .putString(uidKey(cleanUid, "session_business_name"), businessName.trim())
             .putString(uidKey(cleanUid, "license_code"), normalizedCode)
             .putString(uidKey(cleanUid, "device_id"), deviceId.trim())
-            .putInt(uidKey(cleanUid, "connected_devices_count"), connectedDevicesCount.coerceIn(1, 2))
+            .putInt(uidKey(cleanUid, "connected_devices_count"), connectedDevicesCount.coerceAtLeast(1))
             .putBoolean(uidKey(cleanUid, "is_owner_device"), isOwnerDevice)
             .putBoolean(uidKey(cleanUid, "session_active"), active)
             .putBoolean(uidKey(cleanUid, "is_activated"), active)
@@ -141,7 +141,7 @@ class LicenseStorage(context: Context) {
         val cleanUid = uid.trim()
         if (cleanUid.isBlank()) return
         userSessionPrefs(cleanUid).edit()
-            .putInt(uidKey(cleanUid, "connected_devices_count"), count.coerceIn(0, 2))
+            .putInt(uidKey(cleanUid, "connected_devices_count"), count.coerceAtLeast(1))
             .apply()
     }
 
@@ -150,7 +150,7 @@ class LicenseStorage(context: Context) {
         if (cleanUid.isBlank()) return 1
         return userSessionPrefs(cleanUid)
             .getInt(uidKey(cleanUid, "connected_devices_count"), 1)
-            .coerceIn(1, 2)
+            .coerceAtLeast(1)
     }
 
     fun updateIsOwnerDevice(uid: String, isOwner: Boolean) {
@@ -179,7 +179,7 @@ class LicenseStorage(context: Context) {
         val businessName = uPrefs.getString(uidKey(resolvedUid, "session_business_name"), null)?.trim().orEmpty()
         val code = uPrefs.getString(uidKey(resolvedUid, "license_code"), null)?.trim()?.uppercase().orEmpty()
         val boundDeviceId = uPrefs.getString(uidKey(resolvedUid, "device_id"), null)?.trim().orEmpty()
-        val connectedCount = uPrefs.getInt(uidKey(resolvedUid, "connected_devices_count"), 1).coerceIn(1, 2)
+        val connectedCount = uPrefs.getInt(uidKey(resolvedUid, "connected_devices_count"), 1).coerceAtLeast(1)
         val isOwnerDevice = uPrefs.getBoolean(uidKey(resolvedUid, "is_owner_device"), true)
         val active = uPrefs.getBoolean(uidKey(resolvedUid, "session_active"), false)
         val savedSeal = uPrefs.getString(uidKey(resolvedUid, "integrity_seal"), null).orEmpty()

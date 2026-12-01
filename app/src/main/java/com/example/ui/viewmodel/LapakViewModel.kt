@@ -1227,7 +1227,7 @@ class LapakViewModel(
                 activationAuthRepository.observeUserProfile(currentUserId).collect { profile ->
                     if (!isActiveAuthenticatedSession()) return@collect
                     if (profile != null) {
-                        val count = profile.connectedDevicesCount.coerceIn(1, ActivationAuthRepository.MAX_REGISTERED_DEVICES)
+                        val count = profile.connectedDevicesCount.coerceAtLeast(1)
                         _connectedDevicesCount.value = count
                         licenseStorage.updateConnectedDevicesCount(currentUserId, count)
 
