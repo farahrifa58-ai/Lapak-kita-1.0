@@ -89,6 +89,11 @@ class LapakViewModel(
     private val backgroundJobs = mutableListOf<Job>()
     private val sellerSyncMutexes = ConcurrentHashMap<Long, Mutex>()
     private val activeVendorsSyncInProgress = AtomicBoolean(false)
+    // Authoritative server stock map keyed by cloudProductId (`${vendorCode}_${localProductId}`)
+    // Populated exclusively from `owners/{ownerUid}/products/{productId}` snapshots and atomic/explicit writes.
+    private val liveOwnerProductStocks = ConcurrentHashMap<String, Int>()
+    private val _isRecoveringWebStock = MutableStateFlow(false)
+    val isRecoveringWebStock: StateFlow<Boolean> = _isRecoveringWebStock.asStateFlow()
 
     private fun isActiveAuthenticatedSession(): Boolean {
         return sessionActiveFlag.get() &&
@@ -145,6 +150,8 @@ class LapakViewModel(
         }
 
         processedSubmissionIds.clear()
+        liveOwnerProductStocks.clear()
+        _isRecoveringWebStock.value = false
         manualRoleOverride = null
         _showRoleSwitchDialog.value = false
         _isRestoringFromCloud.value = false
@@ -641,7 +648,10 @@ class LapakViewModel(
             val result = repository.resetAllStocksManually()
             clearCart()
             delay(150)
-            syncAllVendorsToCloud()
+            if (canWriteToCloud()) {
+                resetAllOwnerProductsStockToZeroInCloud()
+                syncAllVendorsToCloud(allowStockOverwrite = true)
+            }
             _webSyncNotification.value = if (result.resetProductsCount > 0) {
                 "Reset Stok Manual: ${result.resetProductsCount} produk (${result.totalArchivedQty} stok) diarsipkan & direset ke 0."
             } else {
@@ -800,8 +810,12 @@ class LapakViewModel(
             markCloudSyncedNow()
         }
         // Always re-sync all active vendors to Portal Web Penyetor so summaryTotalSold & soldCount reset to 0 cleanly
+        val isResetZeroClosing = archive.leftoverMode == AutoClosingLeftoverMode.RESET_ZERO
+        if (isResetZeroClosing) {
+            resetAllOwnerProductsStockToZeroInCloud()
+        }
         delay(150)
-        syncAllVendorsToCloud()
+        syncAllVendorsToCloud(allowStockOverwrite = isResetZeroClosing)
     }
 
     private suspend fun checkAndRunAutoClosingInternal() {
@@ -829,7 +843,8 @@ class LapakViewModel(
                 clearCart()
                 delay(150)
                 if (canWriteToCloud()) {
-                    syncAllVendorsToCloud()
+                    resetAllOwnerProductsStockToZeroInCloud()
+                    syncAllVendorsToCloud(allowStockOverwrite = true)
                 }
                 val hourLabel = OperationalCycleHelper.formatResetHour(appSettings.value.autoResetHour)
                 _webSyncNotification.value = if (resetResult.resetProductsCount > 0) {
@@ -1073,6 +1088,7 @@ class LapakViewModel(
             }
 
             val vendorsServerReady = CompletableDeferred<Unit>()
+            val ownerProductsServerReady = CompletableDeferred<Unit>()
             val transactionsServerReady = CompletableDeferred<Unit>()
             val expensesServerReady = CompletableDeferred<Unit>()
             val settlementsServerReady = CompletableDeferred<Unit>()
@@ -1082,6 +1098,7 @@ class LapakViewModel(
             // Step 2: Attach real-time onSnapshot listeners FIRST (Download-First)
             startMultiDeviceRealtimeListeners(
                 vendorsServerReady = vendorsServerReady,
+                ownerProductsServerReady = ownerProductsServerReady,
                 transactionsServerReady = transactionsServerReady,
                 expensesServerReady = expensesServerReady,
                 settlementsServerReady = settlementsServerReady,
@@ -1093,13 +1110,24 @@ class LapakViewModel(
             if (localEmptyBeforeRestore && _isOnline.value) {
                 withContext(Dispatchers.IO) {
                     runCatching {
+                        val cloudOwnerProducts = vendorSyncRepository.fetchOwnerProductsDirect(currentUserId)
+                        val authoritativeOwnerRecords = cloudOwnerProducts.getOrNull().orEmpty()
+                        if (cloudOwnerProducts.isSuccess && isActiveAuthenticatedSession()) {
+                            authoritativeOwnerRecords.forEach { rec ->
+                                liveOwnerProductStocks[rec.productId] = rec.stock.coerceAtLeast(0)
+                            }
+                        }
                         val cloudVendors = financialSyncRepository.fetchCloudVendorsCatalog(currentUserId)
                         if (cloudVendors.isSuccess && isActiveAuthenticatedSession()) {
                             repository.mergeCloudVendorsCatalog(
                                 vendors = cloudVendors.getOrThrow(),
                                 currentDeviceId = currentDeviceId,
-                                ignoreSourceDeviceCheck = true
+                                ignoreSourceDeviceCheck = true,
+                                authoritativeCloudProductIds = liveOwnerProductStocks.keys.toSet()
                             )
+                        }
+                        if (authoritativeOwnerRecords.isNotEmpty() && isActiveAuthenticatedSession()) {
+                            repository.reconcileOwnerProductStocksFromCloud(authoritativeOwnerRecords)
                         }
                         val cloudFin = financialSyncRepository.fetchAllCloudFinancialData(currentUserId)
                         if (cloudFin.isSuccess && isActiveAuthenticatedSession()) {
@@ -1120,6 +1148,7 @@ class LapakViewModel(
             val hydratedOnline = withTimeoutOrNull(8_000L) {
                 awaitAll(
                     vendorsServerReady,
+                    ownerProductsServerReady,
                     transactionsServerReady,
                     expensesServerReady,
                     settlementsServerReady,
@@ -1158,6 +1187,10 @@ class LapakViewModel(
             val startupReset = repository.checkAndRunAutoStockResetIfNeeded()
             if (startupReset != null && startupReset.resetProductsCount > 0) {
                 clearCart()
+                if (canWriteToCloud()) {
+                    resetAllOwnerProductsStockToZeroInCloud()
+                    syncAllVendorsToCloud(allowStockOverwrite = true)
+                }
                 val hourLabel = OperationalCycleHelper.formatResetHour(
                     repository.appSettings.first().autoResetHour
                 )
@@ -1179,6 +1212,7 @@ class LapakViewModel(
      */
     private fun startMultiDeviceRealtimeListeners(
         vendorsServerReady: CompletableDeferred<Unit>,
+        ownerProductsServerReady: CompletableDeferred<Unit>,
         transactionsServerReady: CompletableDeferred<Unit>,
         expensesServerReady: CompletableDeferred<Unit>,
         settlementsServerReady: CompletableDeferred<Unit>,
@@ -1220,7 +1254,8 @@ class LapakViewModel(
                             val changed = repository.mergeCloudVendorsCatalog(
                                 vendors = batch.items,
                                 currentDeviceId = currentDeviceId,
-                                ignoreSourceDeviceCheck = !cloudHydratedFlag.get()
+                                ignoreSourceDeviceCheck = !cloudHydratedFlag.get(),
+                                authoritativeCloudProductIds = liveOwnerProductStocks.keys.toSet()
                             )
                             if (changed > 0) {
                                 _lastCloudSyncAt.value = System.currentTimeMillis()
@@ -1234,6 +1269,42 @@ class LapakViewModel(
                     throw e
                 } catch (e: Exception) {
                     Log.w("LapakViewModel", "Realtime vendors catalog listener error: ${e.message}")
+                    vendorsServerReady.complete(Unit)
+                }
+            }
+        )
+
+        // 2b. AUTHORITATIVE Real-Time Product Stock Listener (`owners/{ownerUid}/products/{productId}`)
+        // Single source of truth for live product stock shared with Web Portal Supplier atomic increments
+        // and Cashier atomic `FieldValue.increment(-qty)` decrements.
+        trackListenerJob(
+            viewModelScope.launch {
+                try {
+                    vendorSyncRepository.observeOwnerProductsWithMetadata(currentUserId).collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        val seenIds = mutableSetOf<String>()
+                        for (record in batch.items) {
+                            seenIds.add(record.productId)
+                            liveOwnerProductStocks[record.productId] = record.stock.coerceAtLeast(0)
+                        }
+                        if (!batch.isFromCache) {
+                            liveOwnerProductStocks.keys.retainAll(seenIds)
+                        }
+                        if (batch.items.isNotEmpty()) {
+                            val changed = repository.reconcileOwnerProductStocksFromCloud(batch.items)
+                            if (changed > 0) {
+                                _lastCloudSyncAt.value = System.currentTimeMillis()
+                            }
+                        }
+                        if (!batch.isFromCache) {
+                            ownerProductsServerReady.complete(Unit)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("LapakViewModel", "Realtime owner products stock listener error: ${e.message}")
+                    ownerProductsServerReady.complete(Unit)
                 }
             }
         )
@@ -1385,7 +1456,10 @@ class LapakViewModel(
                     if (resetResult != null && sessionActiveFlag.get()) {
                         clearCart()
                         delay(150)
-                        syncAllVendorsToCloud()
+                        if (canWriteToCloud()) {
+                            resetAllOwnerProductsStockToZeroInCloud()
+                            syncAllVendorsToCloud(allowStockOverwrite = true)
+                        }
                         val hourLabel = OperationalCycleHelper.formatResetHour(appSettings.value.autoResetHour)
                         _webSyncNotification.value = if (resetResult.resetProductsCount > 0) {
                             "Auto-Reset Harian ($hourLabel WIB): ${resetResult.resetProductsCount} produk (${resetResult.totalArchivedQty} sisa stok) diarsipkan & direset ke 0."
@@ -1448,7 +1522,39 @@ class LapakViewModel(
         }
     }
 
-    fun syncAllVendorsToCloud(onComplete: ((Boolean, String) -> Unit)? = null) {
+    /**
+     * Explicitly sets every active product's `stock` to 0 in `owners/{ownerUid}/products/{productId}`.
+     * Called ONLY on explicit Manual Reset, Daily Auto-Reset, or Daily Closing RESET_ZERO.
+     */
+    private suspend fun resetAllOwnerProductsStockToZeroInCloud() {
+        if (!canWriteToCloud() || !_isOnline.value) return
+        withContext(Dispatchers.IO) {
+            val sellers = repository.allSellers.first()
+            for (seller in sellers) {
+                if (!isActiveAuthenticatedSession()) break
+                val snap = repository.getSellerSyncSnapshotDirect(seller.id) ?: continue
+                val vendorCode = snap.sellerDetail.seller.vendorCode.trim().uppercase()
+                if (!VendorCodeGenerator.isValidVendorCode(vendorCode)) continue
+                for (detail in snap.sellerProducts) {
+                    val cloudId = VendorSyncRepository.buildCloudProductId(vendorCode, detail.product.id)
+                    liveOwnerProductStocks[cloudId] = 0
+                    vendorSyncRepository.setOwnerProductStockExplicitly(
+                        vendorCode = vendorCode,
+                        localProductId = detail.product.id,
+                        targetStock = 0,
+                        fallbackSeller = snap.sellerDetail.seller,
+                        fallbackProduct = detail,
+                        expectedUid = currentUserId
+                    )
+                }
+            }
+        }
+    }
+
+    fun syncAllVendorsToCloud(
+        allowStockOverwrite: Boolean = false,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
         if (!canWriteToCloud()) {
             onComplete?.invoke(false, "Menunggu data cloud selesai dimuat sebelum mengunggah ke server.")
             return
@@ -1470,7 +1576,10 @@ class LapakViewModel(
                 for (seller in sellers) {
                     if (!isActiveAuthenticatedSession()) return@launch
                     val directSnapshot = repository.getSellerSyncSnapshotDirect(seller.id) ?: continue
-                    val res = syncSellerSnapshotConcurrently(directSnapshot)
+                    val res = syncSellerSnapshotConcurrently(
+                        snapshot = directSnapshot,
+                        allowStockOverwrite = allowStockOverwrite
+                    )
                     if (res.isSuccess) {
                         successCount++
                     } else {
@@ -1496,6 +1605,108 @@ class LapakViewModel(
     }
 
     /**
+     * Emergency Stock Recovery ("Pulihkan Stok dari Web Supplier"):
+     * Reads all supplier deposit records from `supplier_logs` (plus backward-compatible legacy
+     * `lapak_vendor_submissions`) for the active operational cycle/day, subtracts total sold
+     * quantities from active cashier transactions, and writes the recovered stock to both
+     * local Room DB and Cloud Firestore (`owners/{ownerUid}/products/{productId}`,
+     * `lapak_vendors/{vendorCode}`, and `users/{uid}/vendors/{vendorCode}`).
+     */
+    fun recoverStockFromWebSupplier(
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        if (!isOwner.value) {
+            onComplete(false, "Hanya Owner yang berwenang menjalankan pemulihan stok.")
+            return
+        }
+        if (!isActiveAuthenticatedSession()) {
+            onComplete(false, "Sesi akun tidak aktif. Silakan login Google terlebih dahulu.")
+            return
+        }
+        if (!_isOnline.value) {
+            onComplete(false, "Koneksi internet diperlukan untuk membaca riwayat setoran Web Supplier.")
+            return
+        }
+        if (_isRecoveringWebStock.value) {
+            return
+        }
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            _isRecoveringWebStock.value = true
+            try {
+                val logsRes = vendorSyncRepository.fetchSupplierLogsForOwner(currentUserId)
+                val subsRes = vendorSyncRepository.fetchAllVendorSubmissionsForOwner(currentUserId)
+
+                if (logsRes.isFailure && subsRes.isFailure) {
+                    val err = logsRes.exceptionOrNull()?.message
+                        ?: subsRes.exceptionOrNull()?.message
+                        ?: "Gagal membaca riwayat setoran Web Supplier dari Firestore."
+                    withContext(Dispatchers.Main) { onComplete(false, err) }
+                    return@launch
+                }
+
+                val supplierLogs = logsRes.getOrNull().orEmpty()
+                val vendorSubmissions = subsRes.getOrNull().orEmpty()
+                val recoveryResult = repository.computeAndApplyWebSupplierStockRecovery(
+                    supplierLogs = supplierLogs,
+                    vendorSubmissions = vendorSubmissions
+                )
+
+                if (recoveryResult.restoredProductsCount == 0) {
+                    withContext(Dispatchers.Main) {
+                        onComplete(true, "Tidak ditemukan riwayat setoran stok dari Web Supplier pada siklus/hari aktif.")
+                    }
+                    return@launch
+                }
+
+                // Update authoritative `owners/{ownerUid}/products/{productId}` and live cache
+                val affectedSellerIds = recoveryResult.recoveredItems.map { it.seller.id }.distinct()
+                val snapshotBySellerId = affectedSellerIds.mapNotNull { sId ->
+                    repository.getSellerSyncSnapshotDirect(sId)?.let { sId to it }
+                }.toMap()
+
+                for (item in recoveryResult.recoveredItems) {
+                    val vendorCode = item.seller.vendorCode.trim().uppercase()
+                    if (!VendorCodeGenerator.isValidVendorCode(vendorCode)) continue
+                    val cloudId = VendorSyncRepository.buildCloudProductId(vendorCode, item.product.id)
+                    liveOwnerProductStocks[cloudId] = item.recoveredStock
+                    val snap = snapshotBySellerId[item.seller.id]
+                    val prodDetail = snap?.sellerProducts?.firstOrNull { it.product.id == item.product.id }
+                    vendorSyncRepository.setOwnerProductStockExplicitly(
+                        vendorCode = vendorCode,
+                        localProductId = item.product.id,
+                        targetStock = item.recoveredStock,
+                        fallbackSeller = item.seller,
+                        fallbackProduct = prodDetail,
+                        expectedUid = currentUserId
+                    )
+                }
+
+                // Refresh vendor summaries (`lapak_vendors` & `users/{uid}/vendors`) with recovered stocks
+                for (sellerId in affectedSellerIds) {
+                    val freshSnap = repository.getSellerSyncSnapshotDirect(sellerId) ?: continue
+                    syncSellerSnapshotConcurrently(freshSnap, allowStockOverwrite = true)
+                }
+
+                markCloudSyncedNow()
+                val msg = "Stok dipulihkan! ${recoveryResult.restoredProductsCount} produk diperbarui " +
+                    "(Setor Web: ${recoveryResult.totalSuppliedQty}, Terjual Kasir: ${recoveryResult.totalSoldQty} → Sisa Stok: ${recoveryResult.totalRecoveredStock})."
+                _webSyncNotification.value = msg
+                withContext(Dispatchers.Main) { onComplete(true, msg) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("LapakViewModel", "Emergency web stock recovery failed", e)
+                withContext(Dispatchers.Main) {
+                    onComplete(false, e.message ?: "Gagal memulihkan stok dari riwayat Web Supplier.")
+                }
+            } finally {
+                _isRecoveringWebStock.value = false
+            }
+        }
+        trackBackgroundJob(job)
+    }
+
+    /**
      * Two-way Firestore financial synchronization:
      * 1. Pulls chronological transactions, operating expenses, and seller settlements from Firestore
      *    and merges any missing records into local Room DB (new-device cross-device recovery).
@@ -1514,14 +1725,25 @@ class LapakViewModel(
                 var pulledCount = 0
                 var vendorsFetchedOk = false
                 var financialFetchedOk = false
+                val cloudOwnerProducts = vendorSyncRepository.fetchOwnerProductsDirect(currentUserId)
+                val authoritativeOwnerRecords = cloudOwnerProducts.getOrNull().orEmpty()
+                if (cloudOwnerProducts.isSuccess && isActiveAuthenticatedSession()) {
+                    authoritativeOwnerRecords.forEach { rec ->
+                        liveOwnerProductStocks[rec.productId] = rec.stock.coerceAtLeast(0)
+                    }
+                }
                 val cloudVendors = financialSyncRepository.fetchCloudVendorsCatalog(currentUserId)
                 if (cloudVendors.isSuccess && isActiveAuthenticatedSession()) {
                     vendorsFetchedOk = true
                     pulledCount += repository.mergeCloudVendorsCatalog(
                         vendors = cloudVendors.getOrThrow(),
                         currentDeviceId = currentDeviceId,
-                        ignoreSourceDeviceCheck = true
+                        ignoreSourceDeviceCheck = true,
+                        authoritativeCloudProductIds = liveOwnerProductStocks.keys.toSet()
                     )
+                }
+                if (authoritativeOwnerRecords.isNotEmpty() && isActiveAuthenticatedSession()) {
+                    pulledCount += repository.reconcileOwnerProductStocksFromCloud(authoritativeOwnerRecords)
                 }
 
                 val cloudFetch = financialSyncRepository.fetchAllCloudFinancialData(currentUserId)
@@ -1592,7 +1814,8 @@ class LapakViewModel(
 
     private suspend fun syncSellerSnapshotConcurrently(
         snapshot: SellerCloudSyncSnapshot,
-        lastProcessedSubmissionId: String = ""
+        lastProcessedSubmissionId: String = "",
+        allowStockOverwrite: Boolean = false
     ): Result<Unit> {
         if (!canWriteToCloud()) {
             return Result.failure(IllegalStateException("Menunggu data cloud selesai dimuat sebelum menyinkronkan"))
@@ -1602,6 +1825,19 @@ class LapakViewModel(
             if (!canWriteToCloud()) {
                 return@withLock Result.failure(IllegalStateException("Menunggu data cloud selesai dimuat sebelum menyinkronkan"))
             }
+            // Unless an explicit stock reset/recovery is requested, NEVER overwrite cloud `stock` from local cache.
+            // Sync product metadata only to `owners/{ownerUid}/products/{productId}` and preserve live server stock!
+            if (!allowStockOverwrite) {
+                val metaRes = vendorSyncRepository.syncOwnerProductsMetadataWithoutOverwritingStock(
+                    sellerDetail = snapshot.sellerDetail,
+                    sellerProducts = snapshot.sellerProducts,
+                    expectedUid = currentUserId
+                )
+                metaRes.getOrNull()?.forEach { (cloudProdId, serverStock) ->
+                    liveOwnerProductStocks[cloudProdId] = serverStock.coerceAtLeast(0)
+                }
+            }
+            val authoritativeStockMap = liveOwnerProductStocks.toMap()
             coroutineScope {
                 val publicPortalDeferred = async {
                     vendorSyncRepository.syncVendorToFirestore(
@@ -1610,7 +1846,9 @@ class LapakViewModel(
                         shopProfile = snapshot.shopProfile,
                         appSettings = snapshot.appSettings,
                         lastProcessedSubmissionId = lastProcessedSubmissionId,
-                        expectedUid = currentUserId
+                        expectedUid = currentUserId,
+                        authoritativeStockByProductId = authoritativeStockMap,
+                        allowStockOverwrite = allowStockOverwrite
                     )
                 }
                 val userCatalogDeferred = async {
@@ -1618,7 +1856,9 @@ class LapakViewModel(
                         sellerDetail = snapshot.sellerDetail,
                         sellerProducts = snapshot.sellerProducts,
                         sourceDeviceId = currentDeviceId,
-                        expectedUid = currentUserId
+                        expectedUid = currentUserId,
+                        authoritativeStockByProductId = authoritativeStockMap,
+                        allowStockOverwrite = allowStockOverwrite
                     )
                 }
                 val publicResult = publicPortalDeferred.await()
@@ -1858,15 +2098,29 @@ class LapakViewModel(
 
     fun deleteSeller(seller: Seller, onDone: () -> Unit) {
         viewModelScope.launch {
+            val sellerProductsBeforeDelete = repository.getSellerSyncSnapshotDirect(seller.id)?.sellerProducts.orEmpty()
             repository.deleteSeller(seller)
             if (canWriteToCloud()) {
                 coroutineScope {
+                    val ownerProductsDelete = async {
+                        val vendorCode = seller.vendorCode.trim().uppercase()
+                        sellerProductsBeforeDelete.forEach { detail ->
+                            val cloudId = VendorSyncRepository.buildCloudProductId(vendorCode, detail.product.id)
+                            liveOwnerProductStocks.remove(cloudId)
+                            vendorSyncRepository.deleteOwnerProduct(
+                                vendorCode = vendorCode,
+                                localProductId = detail.product.id,
+                                expectedUid = currentUserId
+                            )
+                        }
+                    }
                     val publicDelete = async {
                         vendorSyncRepository.deleteVendorFromFirestore(seller.vendorCode, expectedUid = currentUserId)
                     }
                     val userDelete = async {
                         financialSyncRepository.deleteVendorCatalogFromUserCloud(seller.vendorCode, expectedUid = currentUserId)
                     }
+                    ownerProductsDelete.await()
                     publicDelete.await()
                     userDelete.await()
                 }
@@ -1885,7 +2139,21 @@ class LapakViewModel(
 
     fun deleteProduct(product: Product, onDone: () -> Unit) {
         viewModelScope.launch {
+            val sellerCode = rawSellers.value.firstOrNull { it.id == product.sellerId }?.vendorCode.orEmpty()
             repository.deleteProduct(product)
+            if (canWriteToCloud() && sellerCode.isNotBlank()) {
+                val cloudId = VendorSyncRepository.buildCloudProductId(sellerCode, product.id)
+                liveOwnerProductStocks.remove(cloudId)
+                trackBackgroundJob(
+                    viewModelScope.launch(Dispatchers.IO) {
+                        vendorSyncRepository.deleteOwnerProduct(
+                            vendorCode = sellerCode,
+                            localProductId = product.id,
+                            expectedUid = currentUserId
+                        )
+                    }
+                )
+            }
             syncSingleSellerToCloud(product.sellerId, showSuccessFeedback = true)
             onDone()
         }
@@ -1973,6 +2241,30 @@ class LapakViewModel(
                 notes = notes
             )
             if (result.isSuccess) {
+                if (canWriteToCloud() && _isOnline.value) {
+                    withContext(Dispatchers.IO) {
+                        val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                        val seller = snap?.sellerDetail?.seller
+                        val prodDetail = snap?.sellerProducts?.firstOrNull { it.product.id == productId }
+                        if (seller != null) {
+                            val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, productId)
+                            val prev = liveOwnerProductStocks[cloudId]
+                            if (prev != null) {
+                                liveOwnerProductStocks[cloudId] = (prev + quantity).coerceAtLeast(0)
+                            } else if (prodDetail != null) {
+                                liveOwnerProductStocks[cloudId] = prodDetail.currentStock.coerceAtLeast(0)
+                            }
+                            vendorSyncRepository.incrementOwnerProductStock(
+                                vendorCode = seller.vendorCode,
+                                localProductId = productId,
+                                delta = quantity.toLong(),
+                                fallbackSeller = seller,
+                                fallbackProduct = prodDetail,
+                                expectedUid = currentUserId
+                            )
+                        }
+                    }
+                }
                 syncSingleSellerToCloud(sellerId, showSuccessFeedback = true)
                 onSuccess()
             } else {
@@ -2007,6 +2299,25 @@ class LapakViewModel(
                     } else item
                 }
                 _cart.value = updatedCart
+                if (canWriteToCloud() && _isOnline.value) {
+                    withContext(Dispatchers.IO) {
+                        val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                        val seller = snap?.sellerDetail?.seller
+                        val prodDetail = snap?.sellerProducts?.firstOrNull { it.product.id == productId }
+                        if (seller != null) {
+                            val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, productId)
+                            liveOwnerProductStocks[cloudId] = finalStock.coerceAtLeast(0)
+                            vendorSyncRepository.setOwnerProductStockExplicitly(
+                                vendorCode = seller.vendorCode,
+                                localProductId = productId,
+                                targetStock = finalStock,
+                                fallbackSeller = seller,
+                                fallbackProduct = prodDetail,
+                                expectedUid = currentUserId
+                            )
+                        }
+                    }
+                }
                 syncSingleSellerToCloud(sellerId, showSuccessFeedback = true)
                 onSuccess(finalStock)
             } else {
@@ -2136,12 +2447,36 @@ class LapakViewModel(
                 val trx = result.getOrThrow()
                 _lastCompletedTransaction.value = trx
                 clearCart()
-                affectedSellerIds.forEach { syncSingleSellerToCloud(it) }
-                // Real-time background auto-backup of transaction + itemized shares to Firestore
+                // Atomic Cloud stock deduction via FieldValue.increment(-qtyTerjual) on `owners/{ownerUid}/products/{productId}`
                 val savedItems = repository.getItemsForTransactionDirect(trx.id)
                 if (canWriteToCloud() && _isOnline.value) {
                     trackBackgroundJob(
                         viewModelScope.launch(Dispatchers.IO) {
+                            val soldByProductKey = items.groupBy { it.seller.id to it.product.id }
+                            for ((pair, cartEntries) in soldByProductKey) {
+                                val (sellerId, prodId) = pair
+                                val qtySold = cartEntries.sumOf { it.quantity }
+                                if (qtySold <= 0) continue
+                                val seller = cartEntries.first().seller
+                                val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, prodId)
+                                val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                                val freshDetail = snap?.sellerProducts?.firstOrNull { it.product.id == prodId }
+                                val prevCloudStock = liveOwnerProductStocks[cloudId]
+                                if (prevCloudStock != null) {
+                                    liveOwnerProductStocks[cloudId] = (prevCloudStock - qtySold).coerceAtLeast(0)
+                                } else if (freshDetail != null) {
+                                    liveOwnerProductStocks[cloudId] = freshDetail.currentStock.coerceAtLeast(0)
+                                }
+                                vendorSyncRepository.incrementOwnerProductStock(
+                                    vendorCode = seller.vendorCode,
+                                    localProductId = prodId,
+                                    delta = -qtySold.toLong(),
+                                    fallbackSeller = seller,
+                                    fallbackProduct = freshDetail,
+                                    expectedUid = currentUserId
+                                )
+                            }
+                            affectedSellerIds.forEach { syncSingleSellerToCloud(it) }
                             val syncRes = financialSyncRepository.syncTransactionToFirestore(
                                 trx,
                                 savedItems,
@@ -2152,6 +2487,7 @@ class LapakViewModel(
                     )
                 } else {
                     markPendingCloudSync()
+                    affectedSellerIds.forEach { syncSingleSellerToCloud(it) }
                 }
                 onSuccess(trx)
             } else {
@@ -2177,12 +2513,35 @@ class LapakViewModel(
             val affectedSellers = savedItems.map { it.sellerId }.distinct()
             val res = repository.cancelTransaction(trxId, reason)
             if (res.isSuccess) {
-                affectedSellers.forEach { syncSingleSellerToCloud(it) }
-                // Update cancelled status in Firestore immediately in background
+                // Atomically restore cancelled stock in Firestore via FieldValue.increment(+qty)
                 if (canWriteToCloud() && _isOnline.value) {
                     repository.getTransactionById(trxId)?.let { updatedTrx ->
                         trackBackgroundJob(
                             viewModelScope.launch(Dispatchers.IO) {
+                                val sellersById = repository.allSellers.first().associateBy { it.id }
+                                val restoredByKey = savedItems.groupBy { it.sellerId to it.productId }
+                                for ((pair, entries) in restoredByKey) {
+                                    val (sellerId, prodId) = pair
+                                    val qtyRestored = entries.sumOf { it.quantity }
+                                    val seller = sellersById[sellerId] ?: continue
+                                    if (qtyRestored <= 0 || prodId <= 0L) continue
+                                    val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, prodId)
+                                    val prev = liveOwnerProductStocks[cloudId]
+                                    if (prev != null) {
+                                        liveOwnerProductStocks[cloudId] = (prev + qtyRestored).coerceAtLeast(0)
+                                    }
+                                    val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                                    val freshDetail = snap?.sellerProducts?.firstOrNull { it.product.id == prodId }
+                                    vendorSyncRepository.incrementOwnerProductStock(
+                                        vendorCode = seller.vendorCode,
+                                        localProductId = prodId,
+                                        delta = qtyRestored.toLong(),
+                                        fallbackSeller = seller,
+                                        fallbackProduct = freshDetail,
+                                        expectedUid = currentUserId
+                                    )
+                                }
+                                affectedSellers.forEach { syncSingleSellerToCloud(it) }
                                 val syncRes = financialSyncRepository.syncTransactionToFirestore(
                                     updatedTrx,
                                     savedItems,
@@ -2194,6 +2553,7 @@ class LapakViewModel(
                     }
                 } else {
                     markPendingCloudSync()
+                    affectedSellers.forEach { syncSingleSellerToCloud(it) }
                 }
                 onSuccess()
             } else {
@@ -2211,6 +2571,7 @@ class LapakViewModel(
         onError: (String) -> Unit
     ) {
         viewModelScope.launch {
+            val oldItems = repository.getItemsForTransactionDirect(trxId)
             val res = repository.updateTransaction(
                 transactionId = trxId,
                 paymentMethod = paymentMethod,
@@ -2220,12 +2581,38 @@ class LapakViewModel(
             if (res.isSuccess) {
                 val editResult = res.getOrThrow()
                 onSuccess(editResult.transaction)
-                editResult.affectedSellerIds.forEach { sellerId ->
-                    syncSingleSellerToCloud(sellerId)
-                }
                 if (canWriteToCloud() && _isOnline.value) {
                     trackBackgroundJob(
                         viewModelScope.launch(Dispatchers.IO) {
+                            val sellersById = repository.allSellers.first().associateBy { it.id }
+                            val oldQtyByKey = oldItems.groupBy { it.sellerId to it.productId }
+                                .mapValues { (_, list) -> list.sumOf { it.quantity } }
+                            val newQtyByKey = editResult.items.groupBy { it.sellerId to it.productId }
+                                .mapValues { (_, list) -> list.sumOf { it.quantity } }
+                            val allKeys = (oldQtyByKey.keys + newQtyByKey.keys).distinct()
+                            for ((sellerId, prodId) in allKeys) {
+                                val stockDelta = (oldQtyByKey[sellerId to prodId] ?: 0) - (newQtyByKey[sellerId to prodId] ?: 0)
+                                if (stockDelta == 0 || prodId <= 0L) continue
+                                val seller = sellersById[sellerId] ?: continue
+                                val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, prodId)
+                                val prev = liveOwnerProductStocks[cloudId]
+                                if (prev != null) {
+                                    liveOwnerProductStocks[cloudId] = (prev + stockDelta).coerceAtLeast(0)
+                                }
+                                val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                                val freshDetail = snap?.sellerProducts?.firstOrNull { it.product.id == prodId }
+                                vendorSyncRepository.incrementOwnerProductStock(
+                                    vendorCode = seller.vendorCode,
+                                    localProductId = prodId,
+                                    delta = stockDelta.toLong(),
+                                    fallbackSeller = seller,
+                                    fallbackProduct = freshDetail,
+                                    expectedUid = currentUserId
+                                )
+                            }
+                            editResult.affectedSellerIds.forEach { sellerId ->
+                                syncSingleSellerToCloud(sellerId)
+                            }
                             val syncRes = financialSyncRepository.syncTransactionToFirestore(
                                 transaction = editResult.transaction,
                                 items = editResult.items,
@@ -2236,6 +2623,9 @@ class LapakViewModel(
                     )
                 } else {
                     markPendingCloudSync()
+                    editResult.affectedSellerIds.forEach { sellerId ->
+                        syncSingleSellerToCloud(sellerId)
+                    }
                 }
             } else {
                 onError(res.exceptionOrNull()?.message ?: "Gagal memperbarui transaksi")
@@ -2349,6 +2739,9 @@ class LapakViewModel(
             return
         }
         viewModelScope.launch {
+            val oldStockBeforeCorrection = productsWithDetails.value
+                .firstOrNull { it.product.id == productId }
+                ?.currentStock
             val res = repository.correctProductSoldCount(
                 sellerId = sellerId,
                 productId = productId,
@@ -2359,27 +2752,59 @@ class LapakViewModel(
             )
             if (res.isSuccess) {
                 val result = res.getOrThrow()
-                if (canWriteToCloud() && _isOnline.value && result.affectedTransactionIds.isNotEmpty()) {
+                if (canWriteToCloud() && _isOnline.value) {
                     trackBackgroundJob(
                         viewModelScope.launch(Dispatchers.IO) {
-                            var allSynced = true
-                            for (trxId in result.affectedTransactionIds) {
-                                val trx = repository.getTransactionById(trxId) ?: continue
-                                val items = repository.getItemsForTransactionDirect(trxId)
-                                val syncRes = financialSyncRepository.syncTransactionToFirestore(
-                                    transaction = trx,
-                                    items = items,
-                                    expectedUid = currentUserId
-                                )
-                                if (syncRes.isFailure) allSynced = false
+                            if (adjustStock) {
+                                val snap = repository.getSellerSyncSnapshotDirect(sellerId)
+                                val seller = snap?.sellerDetail?.seller
+                                val prodDetail = snap?.sellerProducts?.firstOrNull { it.product.id == productId }
+                                val stockDelta = if (prodDetail != null && oldStockBeforeCorrection != null) {
+                                    prodDetail.currentStock - oldStockBeforeCorrection
+                                } else {
+                                    -result.delta
+                                }
+                                if (stockDelta != 0 && seller != null) {
+                                    val cloudId = VendorSyncRepository.buildCloudProductId(seller.vendorCode, productId)
+                                    val prev = liveOwnerProductStocks[cloudId]
+                                    if (prev != null) {
+                                        liveOwnerProductStocks[cloudId] = (prev + stockDelta).coerceAtLeast(0)
+                                    } else if (prodDetail != null) {
+                                        liveOwnerProductStocks[cloudId] = prodDetail.currentStock.coerceAtLeast(0)
+                                    }
+                                    vendorSyncRepository.incrementOwnerProductStock(
+                                        vendorCode = seller.vendorCode,
+                                        localProductId = productId,
+                                        delta = stockDelta.toLong(),
+                                        fallbackSeller = seller,
+                                        fallbackProduct = prodDetail,
+                                        expectedUid = currentUserId
+                                    )
+                                }
                             }
-                            if (allSynced) markCloudSyncedNow() else markPendingCloudSync()
+                            if (result.affectedTransactionIds.isNotEmpty()) {
+                                var allSynced = true
+                                for (trxId in result.affectedTransactionIds) {
+                                    val trx = repository.getTransactionById(trxId) ?: continue
+                                    val items = repository.getItemsForTransactionDirect(trxId)
+                                    val syncRes = financialSyncRepository.syncTransactionToFirestore(
+                                        transaction = trx,
+                                        items = items,
+                                        expectedUid = currentUserId
+                                    )
+                                    if (syncRes.isFailure) allSynced = false
+                                }
+                                if (allSynced) markCloudSyncedNow() else markPendingCloudSync()
+                            }
+                            syncSingleSellerToCloud(sellerId)
                         }
                     )
-                } else if (result.affectedTransactionIds.isNotEmpty()) {
-                    markPendingCloudSync()
+                } else {
+                    if (result.affectedTransactionIds.isNotEmpty()) {
+                        markPendingCloudSync()
+                    }
+                    syncSingleSellerToCloud(sellerId)
                 }
-                syncSingleSellerToCloud(sellerId)
                 onSuccess(result)
             } else {
                 onError(res.exceptionOrNull()?.message ?: "Gagal mengoreksi jumlah terjual")

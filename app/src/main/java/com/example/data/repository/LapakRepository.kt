@@ -85,6 +85,23 @@ data class StockResetResult(
     val isAutoReset: Boolean
 )
 
+data class WebStockRecoveryItem(
+    val seller: Seller,
+    val product: Product,
+    val suppliedQty: Int,
+    val soldQty: Int,
+    val previousStock: Int,
+    val recoveredStock: Int
+)
+
+data class WebStockRecoveryResult(
+    val restoredProductsCount: Int,
+    val totalSuppliedQty: Int,
+    val totalSoldQty: Int,
+    val totalRecoveredStock: Int,
+    val recoveredItems: List<WebStockRecoveryItem>
+)
+
 data class LocalFinancialSyncSnapshot(
     val sellers: List<Seller>,
     val transactions: List<LapakTransaction>,
@@ -436,24 +453,45 @@ class LapakRepository(private val dao: LapakDao) {
             editedProductsCount++
         }
 
-        // 3. Apply daily stock additions belonging strictly to this seller
+        // 3. Apply daily stock additions belonging strictly to this seller.
+        // If `stockAppliedAtomically == true`, Web Portal already ran WriteBatch increment(qty)
+        // on `owners/{ownerUid}/products/{productId}` + `supplier_logs`, so we do NOT double-add locally;
+        // real-time `onSnapshot` on `owners/{ownerUid}/products` reconciles the exact server stock.
         val refreshedSellerProducts = dao.getProductsBySellerDirect(seller.id).associateBy { it.id }
         for (sa in submission.stockAdditions) {
             val prod = refreshedSellerProducts[sa.localProductId] ?: continue
             if (sa.addedQty <= 0) continue
-            val noteText = buildString {
-                append("Kiriman via Web Penyetor")
-                if (submission.note.isNotBlank()) append(" (${submission.note})")
+            if (!submission.stockAppliedAtomically) {
+                val noteText = buildString {
+                    append("Kiriman via Web Penyetor")
+                    if (submission.note.isNotBlank()) append(" (${submission.note})")
+                }
+                depositStock(
+                    sellerId = seller.id,
+                    productId = prod.id,
+                    quantity = sa.addedQty,
+                    unit = prod.unit,
+                    sellingPrice = prod.sellingPrice,
+                    sellerShare = prod.sellerShare,
+                    notes = noteText
+                )
+            } else {
+                val currentTotalStock = dao.getProductTotalStock(prod.id)
+                val noteText = buildString {
+                    append("Kiriman atomik via Web Penyetor (+${sa.addedQty} ${prod.unit})")
+                    if (submission.note.isNotBlank()) append(" (${submission.note})")
+                }
+                dao.insertMovement(
+                    StockMovement(
+                        productId = prod.id,
+                        sellerId = seller.id,
+                        type = StockMovementType.SETORAN_TAMBAHAN,
+                        quantityChange = sa.addedQty,
+                        finalStock = currentTotalStock,
+                        reasonOrNote = noteText
+                    )
+                )
             }
-            depositStock(
-                sellerId = seller.id,
-                productId = prod.id,
-                quantity = sa.addedQty,
-                unit = prod.unit,
-                sellingPrice = prod.sellingPrice,
-                sellerShare = prod.sellerShare,
-                notes = noteText
-            )
             totalAddedStock += sa.addedQty
         }
 
@@ -2503,7 +2541,8 @@ data class FinancialData(
     suspend fun mergeCloudVendorsCatalog(
         vendors: List<com.example.data.firebase.CloudVendorCatalogRecord>,
         currentDeviceId: String,
-        ignoreSourceDeviceCheck: Boolean = false
+        ignoreSourceDeviceCheck: Boolean = false,
+        authoritativeCloudProductIds: Set<String> = emptySet()
     ): Int = withContext(Dispatchers.IO) {
         cloudMergeMutex.lock()
         try {
@@ -2664,44 +2703,268 @@ data class FinancialData(
                         }
                     }
 
-                    // Reconcile live stock quantity to match cloud snapshot
-                    val currentLocalStock = dao.getProductTotalStock(targetProd.id)
-                    val targetStock = cp.currentStock.coerceAtLeast(0)
-                    if (currentLocalStock != targetStock) {
-                        val activeLots = dao.getActiveStockLotsForProduct(targetProd.id)
-                        if (targetStock == 0) {
-                            for (lot in activeLots) {
-                                dao.updateStockLot(lot.copy(currentQty = 0))
-                            }
-                        } else if (targetStock > currentLocalStock) {
-                            val diff = targetStock - currentLocalStock
-                            dao.insertStockLot(
-                                StockLot(
-                                    productId = targetProd.id,
-                                    sellerId = targetSeller.id,
-                                    initialQty = diff,
-                                    currentQty = diff,
-                                    unit = targetProd.unit,
-                                    sellingPrice = targetProd.sellingPrice,
-                                    sellerShare = targetProd.sellerShare,
-                                    notes = "Sinkronisasi real-time antar HP"
-                                )
+                    // Reconcile live stock quantity ONLY if this product is not already governed
+                    // by the authoritative `owners/{ownerUid}/products/{productId}` real-time stream.
+                    val cloudProdId = com.example.data.firebase.VendorSyncRepository.buildCloudProductId(cleanCode, targetProd.id)
+                    if (cloudProdId !in authoritativeCloudProductIds) {
+                        val currentLocalStock = dao.getProductTotalStock(targetProd.id)
+                        val targetStock = cp.currentStock.coerceAtLeast(0)
+                        if (currentLocalStock != targetStock) {
+                            reconcileSingleProductLocalStockLocked(
+                                product = targetProd,
+                                sellerId = targetSeller.id,
+                                targetStock = targetStock,
+                                lotNote = "Sinkronisasi real-time antar HP"
                             )
-                        } else {
-                            // Reduce FIFO across active lots to match sales/adjustments on companion HP
-                            var toDeduct = currentLocalStock - targetStock
-                            for (lot in activeLots) {
-                                if (toDeduct <= 0) break
-                                val take = minOf(lot.currentQty, toDeduct)
-                                dao.updateStockLot(lot.copy(currentQty = (lot.currentQty - take).coerceAtLeast(0)))
-                                toDeduct -= take
-                            }
+                            updatedCount++
                         }
-                        updatedCount++
                     }
                 }
             }
             updatedCount
+        } finally {
+            cloudMergeMutex.unlock()
+        }
+    }
+
+    private suspend fun reconcileSingleProductLocalStockLocked(
+        product: Product,
+        sellerId: Long,
+        targetStock: Int,
+        lotNote: String
+    ): Boolean {
+        val safeTarget = targetStock.coerceAtLeast(0)
+        val currentLocalStock = dao.getProductTotalStock(product.id)
+        if (currentLocalStock == safeTarget) return false
+        val activeLots = dao.getActiveStockLotsForProduct(product.id)
+        if (safeTarget == 0) {
+            for (lot in activeLots) {
+                dao.updateStockLot(lot.copy(currentQty = 0))
+            }
+        } else if (safeTarget > currentLocalStock) {
+            val diff = safeTarget - currentLocalStock
+            dao.insertStockLot(
+                StockLot(
+                    productId = product.id,
+                    sellerId = sellerId,
+                    initialQty = diff,
+                    currentQty = diff,
+                    unit = product.unit,
+                    sellingPrice = product.sellingPrice,
+                    sellerShare = product.sellerShare,
+                    notes = lotNote
+                )
+            )
+        } else {
+            var toDeduct = currentLocalStock - safeTarget
+            for (lot in activeLots) {
+                if (toDeduct <= 0) break
+                val take = minOf(lot.currentQty, toDeduct)
+                dao.updateStockLot(lot.copy(currentQty = (lot.currentQty - take).coerceAtLeast(0)))
+                toDeduct -= take
+            }
+        }
+        return true
+    }
+
+    /**
+     * Reconciles local Room stock lots directly from the authoritative Cloud Firestore
+     * `owners/{ownerUid}/products/{productId}` real-time snapshots so supplier Web Portal
+     * atomic increments and cashier atomic decrements are always reflected accurately.
+     */
+    suspend fun reconcileOwnerProductStocksFromCloud(
+        cloudProducts: List<com.example.data.firebase.CloudOwnerProductRecord>
+    ): Int = withContext(Dispatchers.IO) {
+        if (cloudProducts.isEmpty()) return@withContext 0
+        cloudMergeMutex.lock()
+        try {
+            var updatedCount = 0
+            val sellers = dao.getAllSellersDirect()
+            val sellerByCode = sellers
+                .filter { it.vendorCode.isNotBlank() }
+                .associateBy { it.vendorCode.trim().uppercase() }
+            val productsBySellerId = dao.getAllProductsDirect().groupBy { it.sellerId }
+
+            for (cp in cloudProducts) {
+                val cleanCode = cp.vendorCode.trim().uppercase()
+                val seller = sellerByCode[cleanCode] ?: continue
+                val sellerProducts = productsBySellerId[seller.id].orEmpty()
+                val targetProd = (if (cp.localProductId > 0L) sellerProducts.firstOrNull { it.id == cp.localProductId } else null)
+                    ?: sellerProducts.firstOrNull { it.name.trim().equals(cp.name.trim(), ignoreCase = true) }
+                    ?: continue
+
+                val changed = reconcileSingleProductLocalStockLocked(
+                    product = targetProd,
+                    sellerId = seller.id,
+                    targetStock = cp.stock.coerceAtLeast(0),
+                    lotNote = "Sinkronisasi stok real-time server"
+                )
+                if (changed) updatedCount++
+            }
+            updatedCount
+        } finally {
+            cloudMergeMutex.unlock()
+        }
+    }
+
+    /**
+     * Emergency Stock Recovery from Web Supplier History:
+     * Reads all supplier stock deposits in the active operational cycle from `supplier_logs`
+     * (plus legacy non-atomic `lapak_vendor_submissions` for backward compatibility), subtracts
+     * total sold quantities from active cashier transactions in the same cycle, and updates
+     * each product's stock to the recovered value.
+     */
+    suspend fun computeAndApplyWebSupplierStockRecovery(
+        supplierLogs: List<com.example.data.firebase.CloudSupplierLogRecord>,
+        vendorSubmissions: List<com.example.data.firebase.VendorSubmissionRemote>
+    ): WebStockRecoveryResult = withContext(Dispatchers.IO) {
+        cloudMergeMutex.lock()
+        try {
+            val settings = dao.getAppSettings() ?: AppSettings()
+            val archives = dao.getAllDailyClosingArchivesDirect()
+            val nowMillis = System.currentTimeMillis()
+            val cycleStartMillis = computeCurrentCycleStartMillis(settings, archives, nowMillis)
+            val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+            val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayStr)
+            val hasPostMidnightReset = cycleStartMillis > todayStart
+
+            val sellers = dao.getAllSellersDirect()
+            val sellerByCode = sellers
+                .filter { it.vendorCode.isNotBlank() }
+                .associateBy { it.vendorCode.trim().uppercase() }
+            val allProducts = dao.getAllProductsDirect()
+            val productsBySellerId = allProducts.groupBy { it.sellerId }
+            val productById = allProducts.associateBy { it.id }
+
+            // Aggregate total supplied qty per local product ID for the active cycle
+            val suppliedByProductId = mutableMapOf<Long, Int>()
+            val seenLogIds = mutableSetOf<String>()
+
+            fun resolveLocalProduct(vendorCode: String, localProductId: Long, productName: String): Product? {
+                val seller = sellerByCode[vendorCode.trim().uppercase()] ?: return null
+                val list = productsBySellerId[seller.id].orEmpty()
+                return (if (localProductId > 0L) list.firstOrNull { it.id == localProductId } else null)
+                    ?: list.firstOrNull { productName.isNotBlank() && it.name.trim().equals(productName.trim(), ignoreCase = true) }
+            }
+
+            // 1. Primary source: immutable `supplier_logs`
+            for (log in supplierLogs) {
+                if (!seenLogIds.add(log.logId)) continue
+                val inActiveCycle = if (hasPostMidnightReset) {
+                    log.timestampMillis >= cycleStartMillis
+                } else {
+                    log.timestampMillis >= cycleStartMillis ||
+                        (log.cycleDate.isNotBlank() && log.cycleDate == todayStr)
+                }
+                if (!inActiveCycle || log.qty <= 0) continue
+                val prod = resolveLocalProduct(log.vendorCode, log.localProductId, log.productName) ?: continue
+                suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + log.qty
+            }
+
+            // 2. Backward-compatible fallback: `lapak_vendor_submissions` in active cycle
+            //    - Include `newProducts` initialStock (always created via submission)
+            //    - Include legacy `stockAdditions` ONLY where `!stockAppliedAtomically` (avoid double counting!)
+            for (sub in vendorSubmissions) {
+                if (sub.status == "REJECTED") continue
+                if (sub.createdAtMillis < cycleStartMillis) continue
+
+                for (np in sub.newProducts) {
+                    if (np.initialStock <= 0) continue
+                    val prod = resolveLocalProduct(sub.vendorCode, 0L, np.name) ?: continue
+                    suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + np.initialStock
+                }
+                if (!sub.stockAppliedAtomically) {
+                    for (sa in sub.stockAdditions) {
+                        if (sa.addedQty <= 0) continue
+                        val prod = resolveLocalProduct(sub.vendorCode, sa.localProductId, "") ?: continue
+                        suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + sa.addedQty
+                    }
+                }
+            }
+
+            if (suppliedByProductId.isEmpty()) {
+                return@withContext WebStockRecoveryResult(
+                    restoredProductsCount = 0,
+                    totalSuppliedQty = 0,
+                    totalSoldQty = 0,
+                    totalRecoveredStock = 0,
+                    recoveredItems = emptyList()
+                )
+            }
+
+            // 3. Aggregate valid sold qty per product from active cashier transactions in this cycle
+            val activeTrxIds = dao.getAllTransactionsDirect()
+                .filter { !it.isCancelled && it.timestamp >= cycleStartMillis }
+                .map { it.id }
+                .toSet()
+            val allTxItems = dao.getAllTransactionItemsDirect()
+                .filter { it.transactionId in activeTrxIds }
+
+            val soldByProductId = mutableMapOf<Long, Int>()
+            for ((prodId, _) in suppliedByProductId) {
+                val prod = productById[prodId] ?: continue
+                val soldQty = allTxItems
+                    .filter { matchesProduct(it, prod) }
+                    .sumOf { it.quantity.coerceAtLeast(0) }
+                soldByProductId[prodId] = soldQty
+            }
+
+            // 4. Recompute & apply recovered stock locally for every product in the active cycle
+            val sellerById = sellers.associateBy { it.id }
+            val recoveredItems = mutableListOf<WebStockRecoveryItem>()
+            var totalSupplied = 0
+            var totalSold = 0
+            var totalRecovered = 0
+
+            for ((prodId, suppliedQty) in suppliedByProductId) {
+                val prod = productById[prodId] ?: continue
+                val seller = sellerById[prod.sellerId] ?: continue
+                val soldQty = soldByProductId[prodId] ?: 0
+                val recoveredStock = (suppliedQty - soldQty).coerceAtLeast(0)
+                val previousStock = dao.getProductTotalStock(prod.id)
+
+                reconcileSingleProductLocalStockLocked(
+                    product = prod,
+                    sellerId = seller.id,
+                    targetStock = recoveredStock,
+                    lotNote = "Pemulihan Stok dari Riwayat Web Supplier (Setor: $suppliedQty, Terjual: $soldQty)"
+                )
+
+                if (previousStock != recoveredStock) {
+                    dao.insertMovement(
+                        StockMovement(
+                            productId = prod.id,
+                            sellerId = seller.id,
+                            type = StockMovementType.KOREKSI,
+                            quantityChange = recoveredStock - previousStock,
+                            finalStock = recoveredStock,
+                            reasonOrNote = "Pemulihan Stok Web Supplier (Setor: $suppliedQty, Terjual: $soldQty → Sisa: $recoveredStock)"
+                        )
+                    )
+                }
+
+                recoveredItems.add(
+                    WebStockRecoveryItem(
+                        seller = seller,
+                        product = prod,
+                        suppliedQty = suppliedQty,
+                        soldQty = soldQty,
+                        previousStock = previousStock,
+                        recoveredStock = recoveredStock
+                    )
+                )
+                totalSupplied += suppliedQty
+                totalSold += soldQty
+                totalRecovered += recoveredStock
+            }
+
+            WebStockRecoveryResult(
+                restoredProductsCount = recoveredItems.size,
+                totalSuppliedQty = totalSupplied,
+                totalSoldQty = totalSold,
+                totalRecoveredStock = totalRecovered,
+                recoveredItems = recoveredItems
+            )
         } finally {
             cloudMergeMutex.unlock()
         }

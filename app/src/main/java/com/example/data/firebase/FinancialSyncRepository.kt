@@ -209,7 +209,9 @@ class FinancialSyncRepository(
         sellerDetail: SellerDetailItem,
         sellerProducts: List<ProductDetailItem>,
         sourceDeviceId: String,
-        expectedUid: String? = null
+        expectedUid: String? = null,
+        authoritativeStockByProductId: Map<String, Int> = emptyMap(),
+        allowStockOverwrite: Boolean = false
     ): Result<Unit> {
         val seller = sellerDetail.seller
         val vendorCode = seller.vendorCode.trim().uppercase()
@@ -228,36 +230,61 @@ class FinancialSyncRepository(
         val customFeeType = seller.customAdminFeeType?.takeIf { it in setOf("FIXED", "PERCENTAGE") }.orEmpty()
         val customFeeVal = (seller.customAdminFeeValue ?: 0.0).coerceIn(0.0, 10_000_000.0)
 
-        val productMaps = sellerProducts.take(100).map { detail ->
-            val p = detail.product
-            val safePrice = p.sellingPrice.coerceAtLeast(0.0)
-            val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
-            val safeProfit = (safePrice - safeShare).coerceAtLeast(0.0)
-            val safeStock = detail.currentStock.coerceAtLeast(0)
-            mapOf(
-                "id" to p.id,
-                "localProductId" to p.id,
-                "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
-                "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
-                "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
-                "sellingPrice" to safePrice,
-                "basePrice" to safeShare,
-                "sellerShare" to safeShare,
-                "commission" to safeProfit,
-                "adminProfitPerUnit" to safeProfit,
-                "stock" to safeStock,
-                "currentStock" to safeStock,
-                "soldCount" to detail.soldCount.coerceAtLeast(0),
-                "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
-                "isActive" to p.isActive
-            )
-        }
-
         val path = "users/$uid/vendors/$vendorCode"
         val docRef = vendorsCatalogCollection(uid).document(vendorCode)
 
         return try {
             val existing = docRef.get().await()
+            val existingStockByLocalId = mutableMapOf<Long, Int>()
+            if (existing.exists()) {
+                val rawProds = existing.get("products") as? List<*> ?: emptyList<Any>()
+                for (entry in rawProds) {
+                    val map = entry as? Map<*, *> ?: continue
+                    val localId = (map["localProductId"] as? Number)?.toLong()
+                        ?: (map["id"] as? Number)?.toLong()
+                        ?: continue
+                    val st = (map["stock"] as? Number)?.toInt()
+                        ?: (map["currentStock"] as? Number)?.toInt()
+                        ?: continue
+                    existingStockByLocalId[localId] = st.coerceAtLeast(0)
+                }
+            }
+
+            val productMaps = sellerProducts.take(100).map { detail ->
+                val p = detail.product
+                val safePrice = p.sellingPrice.coerceAtLeast(0.0)
+                val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
+                val safeProfit = (safePrice - safeShare).coerceAtLeast(0.0)
+                val cloudProductId = VendorSyncRepository.buildCloudProductId(vendorCode, p.id)
+                val localStock = detail.currentStock.coerceAtLeast(0)
+                val safeStock = when {
+                    allowStockOverwrite -> localStock
+                    authoritativeStockByProductId.containsKey(cloudProductId) ->
+                        authoritativeStockByProductId[cloudProductId]!!.coerceAtLeast(0)
+                    localStock == 0 && (existingStockByLocalId[p.id] ?: 0) > 0 ->
+                        existingStockByLocalId[p.id]!!
+                    else -> localStock
+                }
+                mapOf(
+                    "id" to p.id,
+                    "localProductId" to p.id,
+                    "productId" to cloudProductId,
+                    "cloudProductId" to cloudProductId,
+                    "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
+                    "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
+                    "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
+                    "sellingPrice" to safePrice,
+                    "basePrice" to safeShare,
+                    "sellerShare" to safeShare,
+                    "commission" to safeProfit,
+                    "adminProfitPerUnit" to safeProfit,
+                    "stock" to safeStock,
+                    "currentStock" to safeStock,
+                    "soldCount" to detail.soldCount.coerceAtLeast(0),
+                    "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
+                    "isActive" to p.isActive
+                )
+            }
             if (!existing.exists()) {
                 val createPayload = mapOf(
                     "ownerUid" to uid,

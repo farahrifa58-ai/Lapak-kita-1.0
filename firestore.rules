@@ -119,7 +119,43 @@ service cloud.firestore {
              (data.editedProducts.size() == 0 || data.editedProducts[0] is map) &&
              data.stockAdditions is list && data.stockAdditions.size() <= 50 &&
              (data.stockAdditions.size() == 0 || data.stockAdditions[0] is map) &&
-             data.note is string && data.note.size() <= 200;
+             data.note is string && data.note.size() <= 200 &&
+             (!('stockAppliedAtomically' in data) || data.stockAppliedAtomically is bool);
+    }
+
+    function isValidOwnerProduct(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             isValidId(data.productId) &&
+             isValidVendorCode(data.vendorCode) &&
+             data.localSellerId is int && data.localSellerId >= 0 &&
+             data.localProductId is int && data.localProductId >= 0 &&
+             data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 100 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+             data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+             data.sellingPrice is number && data.sellingPrice >= 0 &&
+             data.basePrice is number && data.basePrice >= 0 &&
+             data.sellerShare is number && data.sellerShare >= 0 &&
+             data.commission is number && data.commission >= 0 &&
+             data.adminProfitPerUnit is number && data.adminProfitPerUnit >= 0 &&
+             data.stock is int && data.stock >= -10000 && data.stock <= 1000000 &&
+             data.isActive is bool &&
+             (!('lastWriteToken' in data) || (data.lastWriteToken is string && data.lastWriteToken.size() <= 64));
+    }
+
+    function isValidSupplierStockLog(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             isValidVendorCode(data.vendorCode) &&
+             data.writeToken is string && data.writeToken.size() >= 12 && data.writeToken.size() <= 64 &&
+             data.writeToken.matches('^[a-zA-Z0-9_\\-]+$') &&
+             isValidId(data.productId) &&
+             data.localProductId is int && data.localProductId >= 0 &&
+             data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 100 &&
+             data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 100 &&
+             data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+             data.qty is int && data.qty >= 1 && data.qty <= 5000 &&
+             data.note is string && data.note.size() <= 200 &&
+             data.cycleDate is string && (data.cycleDate == '' || data.cycleDate.matches('^\\d{4}-\\d{2}-\\d{2}$'));
     }
 
     function isValidUserProfile(data) {
@@ -330,7 +366,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'ownerUid', 'vendorCode', 'writeToken', 'status',
                          'newProducts', 'editedProducts', 'stockAdditions', 'note',
-                         'createdAt', 'updatedAt'
+                         'stockAppliedAtomically', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidVendorSubmission(incoming()) &&
                        incoming().status == 'PENDING' &&
@@ -356,6 +392,125 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() &&
                        isValidId(submissionId) &&
+                       existing().ownerUid == request.auth.uid;
+    }
+
+    // --- 3b. AUTHORITATIVE OWNER PRODUCTS (Real-Time Single Source of Truth for Stock) ---
+    match /owners/{ownerUid}/products/{productId} {
+      allow get: if (isSignedIn() && request.auth.uid == ownerUid) || isValidId(productId);
+      allow list: if isSignedIn() && request.auth.uid == ownerUid;
+
+      allow create: if isValidId(productId) &&
+                       incoming().ownerUid == ownerUid &&
+                       incoming().productId == productId &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'productId', 'vendorCode', 'localSellerId', 'localProductId',
+                         'supplierName', 'name', 'category', 'unit', 'sellingPrice',
+                         'basePrice', 'sellerShare', 'commission', 'adminProfitPerUnit',
+                         'stock', 'isActive', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'productId', 'vendorCode', 'localSellerId', 'localProductId',
+                         'supplierName', 'name', 'category', 'unit', 'sellingPrice',
+                         'basePrice', 'sellerShare', 'commission', 'adminProfitPerUnit',
+                         'stock', 'isActive', 'lastWriteToken', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidOwnerProduct(incoming()) &&
+                       incoming().stock >= 0 &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       (
+                         (isSignedIn() && request.auth.uid == ownerUid) ||
+                         (
+                           incoming().stock <= 10000 &&
+                           'lastWriteToken' in incoming() &&
+                           incoming().lastWriteToken is string &&
+                           incoming().lastWriteToken.size() >= 12 &&
+                           exists(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)) &&
+                           exists(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)/private/auth) &&
+                           incoming().ownerUid == get(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)).data.ownerUid &&
+                           incoming().lastWriteToken == get(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)/private/auth).data.writeToken
+                         )
+                       );
+
+      allow update: if (
+                         isSignedIn() &&
+                         request.auth.uid == ownerUid &&
+                         isValidId(productId) &&
+                         existing().ownerUid == ownerUid &&
+                         incoming().ownerUid == existing().ownerUid &&
+                         incoming().productId == existing().productId &&
+                         incoming().vendorCode == existing().vendorCode &&
+                         isValidOwnerProduct(incoming()) &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'localSellerId', 'localProductId', 'supplierName', 'name', 'category', 'unit',
+                           'sellingPrice', 'basePrice', 'sellerShare', 'commission', 'adminProfitPerUnit',
+                           'stock', 'isActive', 'updatedAt'
+                         ])
+                       ) || (
+                         // Web Portal Supplier atomic positive stock increment ONLY (authorized by private writeToken)
+                         isValidId(productId) &&
+                         incoming().ownerUid == existing().ownerUid &&
+                         incoming().productId == existing().productId &&
+                         incoming().vendorCode == existing().vendorCode &&
+                         isValidOwnerProduct(incoming()) &&
+                         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'lastWriteToken', 'updatedAt']) &&
+                         incoming().stock is int &&
+                         incoming().stock > existing().stock &&
+                         incoming().stock <= existing().stock + 5000 &&
+                         'lastWriteToken' in incoming() &&
+                         incoming().lastWriteToken is string &&
+                         incoming().lastWriteToken.size() >= 12 &&
+                         exists(/databases/$(database)/documents/lapak_vendors/$(existing().vendorCode)/private/auth) &&
+                         incoming().lastWriteToken == get(/databases/$(database)/documents/lapak_vendors/$(existing().vendorCode)/private/auth).data.writeToken &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time
+                       );
+
+      allow delete: if isSignedIn() &&
+                       request.auth.uid == ownerUid &&
+                       isValidId(productId);
+    }
+
+    // --- 3c. SUPPLIER STOCK LOGS (Immutable Deposit Audit Trail for Web Portal & Emergency Recovery) ---
+    match /supplier_logs/{logId} {
+      allow get: if isSignedIn() &&
+                    isValidId(logId) &&
+                    existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn() &&
+                     existing().ownerUid == request.auth.uid;
+
+      allow create: if isValidId(logId) &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'vendorCode', 'writeToken', 'productId', 'localProductId',
+                         'productName', 'supplierName', 'unit', 'qty', 'note', 'cycleDate',
+                         'timestamp', 'createdAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'vendorCode', 'writeToken', 'productId', 'localProductId',
+                         'productName', 'supplierName', 'unit', 'qty', 'note', 'cycleDate',
+                         'timestamp', 'createdAt'
+                       ]) &&
+                       isValidSupplierStockLog(incoming()) &&
+                       incoming().timestamp is timestamp && incoming().timestamp <= request.time &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       (
+                         (isSignedIn() && incoming().ownerUid == request.auth.uid) ||
+                         (
+                           exists(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)) &&
+                           exists(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)/private/auth) &&
+                           incoming().ownerUid == get(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)).data.ownerUid &&
+                           incoming().writeToken == get(/databases/$(database)/documents/lapak_vendors/$(incoming().vendorCode)/private/auth).data.writeToken
+                         )
+                       );
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() &&
+                       isValidId(logId) &&
                        existing().ownerUid == request.auth.uid;
     }
 

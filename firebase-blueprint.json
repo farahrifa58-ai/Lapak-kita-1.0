@@ -214,6 +214,63 @@
         "vendorCode", "amount", "paymentDateMillis", "paymentMethod",
         "notes", "status", "createdAt", "updatedAt"
       ]
+    },
+    "OwnerProduct": {
+      "title": "OwnerProduct",
+      "description": "Authoritative per-product document storing atomic live stock (`stock`) shared between Web Portal Supplier and Android Owner/Kasir devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "productId": { "type": "string" },
+        "vendorCode": { "type": "string" },
+        "localSellerId": { "type": "integer" },
+        "localProductId": { "type": "integer" },
+        "supplierName": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "unit": { "type": "string" },
+        "sellingPrice": { "type": "number" },
+        "basePrice": { "type": "number" },
+        "sellerShare": { "type": "number" },
+        "commission": { "type": "number" },
+        "adminProfitPerUnit": { "type": "number" },
+        "stock": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "lastWriteToken": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid", "productId", "vendorCode", "localSellerId", "localProductId",
+        "supplierName", "name", "category", "unit", "sellingPrice",
+        "basePrice", "sellerShare", "commission", "adminProfitPerUnit",
+        "stock", "isActive", "createdAt", "updatedAt"
+      ]
+    },
+    "SupplierStockLog": {
+      "title": "SupplierStockLog",
+      "description": "Immutable supplier stock deposit audit log written atomically alongside product stock increments from Web Portal Supplier.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "vendorCode": { "type": "string" },
+        "writeToken": { "type": "string" },
+        "productId": { "type": "string" },
+        "localProductId": { "type": "integer" },
+        "productName": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "unit": { "type": "string" },
+        "qty": { "type": "integer" },
+        "note": { "type": "string" },
+        "cycleDate": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid", "vendorCode", "writeToken", "productId", "localProductId",
+        "productName", "supplierName", "unit", "qty", "note", "cycleDate",
+        "timestamp", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -228,6 +285,14 @@
     "/lapak_vendor_submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/VendorSubmission" },
       "description": "Vendor web portal submissions listened in real-time by the owning Admin."
+    },
+    "/owners/{ownerUid}/products/{productId}": {
+      "schema": { "$ref": "#/entities/OwnerProduct" },
+      "description": "Authoritative real-time product stock document updated via atomic increment() from Web Portal Supplier and Android Cashier."
+    },
+    "/supplier_logs/{logId}": {
+      "schema": { "$ref": "#/entities/SupplierStockLog" },
+      "description": "Immutable supplier stock deposit history used for audit trails and emergency stock recovery."
     },
     "/activation_codes/{codeId}": {
       "schema": { "$ref": "#/entities/ActivationCode" },

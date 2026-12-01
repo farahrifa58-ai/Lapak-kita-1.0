@@ -50,6 +50,7 @@ fun ProductsScreen(
     val cart by viewModel.cart.collectAsState()
     val cartWarning by viewModel.cartWarningMessage.collectAsState()
     val isOwner by viewModel.isOwner.collectAsState()
+    val isRecoveringWebStock by viewModel.isRecoveringWebStock.collectAsState()
 
     val cartTotalItems = remember(cart) { cart.sumOf { it.quantity } }
     val cartTotalAmount = remember(cart) { cart.sumOf { it.subtotal } }
@@ -77,6 +78,7 @@ fun ProductsScreen(
     var editStockTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var editTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var deleteTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
+    var showConfirmRecoverWebStock by remember { mutableStateOf(false) }
 
     val categories = remember(products) {
         listOf("Semua") + products.map { it.product.category }.distinct()
@@ -245,6 +247,47 @@ fun ProductsScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Emergency Stock Recovery Action (Owner only)
+                if (isOwner) {
+                    item {
+                        OutlinedButton(
+                            onClick = { showConfirmRecoverWebStock = true },
+                            enabled = !isRecoveringWebStock,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_recover_stock_web_supplier_products")
+                        ) {
+                            if (isRecoveringWebStock) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Memulihkan Stok dari Web Supplier...",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.Restore,
+                                    contentDescription = "Pulihkan Stok dari Web Supplier",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Pulihkan Stok dari Web Supplier",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -589,6 +632,53 @@ fun ProductsScreen(
                 }
             },
             onDismiss = { deleteTargetProduct = null }
+        )
+    }
+
+    if (showConfirmRecoverWebStock) {
+        AlertDialog(
+            onDismissRequest = { if (!isRecoveringWebStock) showConfirmRecoverWebStock = false },
+            icon = {
+                Icon(
+                    Icons.Default.Restore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    text = "Pulihkan Stok dari Web Supplier?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Sistem akan membaca seluruh catatan setoran stok dari Web Supplier pada siklus/hari aktif, menguranginya dengan total terjual di transaksi kasir, lalu memperbarui angka stok produk di aplikasi dan server Firestore.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.recoverStockFromWebSupplier { _, msg ->
+                            showConfirmRecoverWebStock = false
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    enabled = !isRecoveringWebStock,
+                    modifier = Modifier.testTag("confirm_recover_web_stock_products_button")
+                ) {
+                    Text(if (isRecoveringWebStock) "Memulihkan..." else "Ya, Pulihkan Stok", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmRecoverWebStock = false },
+                    enabled = !isRecoveringWebStock
+                ) {
+                    Text("Batal")
+                }
+            }
         )
     }
 }

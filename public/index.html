@@ -1004,6 +1004,8 @@
       getFirestore,
       doc,
       setDoc,
+      writeBatch,
+      increment,
       onSnapshot,
       serverTimestamp
     } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
@@ -1013,8 +1015,11 @@
       authDomain: "gen-lang-client-0676480047.firebaseapp.com",
       projectId: "gen-lang-client-0676480047"
     };
-    const PRIMARY_FIRESTORE_DATABASE_ID = "ai-studio-android-lapakkit-65c0ab8b-8d4f-41f0-8c09-59a322290fea";
-    const LEGACY_FIRESTORE_DATABASE_ID = "ai-studio-android-lapakkit-7600eb97-cc5e-45ea-a204-647022c41df2";
+    const PRIMARY_FIRESTORE_DATABASE_ID = "ai-studio-android-lapakkit-7ab39410-5c5b-4dc3-8e5d-f33342b70a0e";
+    const FALLBACK_FIRESTORE_DATABASE_IDS = [
+      "ai-studio-android-lapakkit-65c0ab8b-8d4f-41f0-8c09-59a322290fea",
+      "ai-studio-android-lapakkit-7600eb97-cc5e-45ea-a204-647022c41df2"
+    ];
 
     const app = initializeApp(FIREBASE_CONFIG);
     const dbInstances = new Map();
@@ -1034,6 +1039,10 @@
     let vendorData = null;
     let unsubscribeVendor = null;
     let lastProductsPriceSignature = null;
+    // Real-time authoritative stock cache from `owners/{ownerUid}/products/{productId}`
+    const liveOwnerProducts = new Map();     // cloudProductId -> { exists: boolean, stock: number | null, data: object | null }
+    const ownerProductUnsubs = new Map();    // cloudProductId -> unsubscribe fn
+    let activeProductsOwnerUid = "";
 
     // Draft queues (not yet sent to Firestore)
     let draftNewProducts = [];       // { tempId, name, category, unit, sellingPrice, initialStock }
@@ -1192,8 +1201,100 @@
       return Number(p?.id ?? p?.localProductId ?? 0);
     }
 
+    function resolveCloudProductId(vendorCode, p) {
+      const explicit = String(p?.cloudProductId || p?.productId || "").trim();
+      if (explicit && /^[a-zA-Z0-9_\-]+$/.test(explicit)) return explicit;
+      const cleanCode = cleanVendorCode(vendorCode || activeVendorCode);
+      return `${cleanCode}_${getProductId(p)}`;
+    }
+
+    function getWibDateString() {
+      try {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Jakarta",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit"
+        }).formatToParts(new Date());
+        const y = parts.find((x) => x.type === "year")?.value || "";
+        const m = parts.find((x) => x.type === "month")?.value || "";
+        const d = parts.find((x) => x.type === "day")?.value || "";
+        if (y && m && d) return `${y}-${m}-${d}`;
+      } catch (_) {}
+      const now = new Date(Date.now() + 7 * 60 * 60 * 1000);
+      return now.toISOString().slice(0, 10);
+    }
+
     function getProductStock(p) {
+      const cloudId = resolveCloudProductId(vendorData?.vendorCode || activeVendorCode, p);
+      const live = liveOwnerProducts.get(cloudId);
+      if (live && live.exists && live.stock !== null && !Number.isNaN(live.stock)) {
+        return Math.max(0, Number(live.stock));
+      }
       return Math.max(0, Number(p?.stock ?? p?.currentStock ?? 0));
+    }
+
+    function clearOwnerProductListeners() {
+      for (const unsub of ownerProductUnsubs.values()) {
+        try { unsub(); } catch (_) {}
+      }
+      ownerProductUnsubs.clear();
+      liveOwnerProducts.clear();
+      activeProductsOwnerUid = "";
+    }
+
+    function syncOwnerProductListeners(ownerUid, vendorCode, products) {
+      const cleanOwnerUid = String(ownerUid || "").trim();
+      if (!cleanOwnerUid) {
+        clearOwnerProductListeners();
+        return;
+      }
+      if (activeProductsOwnerUid && activeProductsOwnerUid !== cleanOwnerUid) {
+        clearOwnerProductListeners();
+      }
+      activeProductsOwnerUid = cleanOwnerUid;
+
+      const wantedIds = new Set();
+      for (const p of (products || [])) {
+        const cloudId = resolveCloudProductId(vendorCode, p);
+        if (!cloudId) continue;
+        wantedIds.add(cloudId);
+        if (!ownerProductUnsubs.has(cloudId)) {
+          const prodRef = doc(activeDb, "owners", cleanOwnerUid, "products", cloudId);
+          const unsub = onSnapshot(
+            prodRef,
+            (snap) => {
+              if (snap.exists()) {
+                const data = snap.data();
+                liveOwnerProducts.set(cloudId, {
+                  exists: true,
+                  stock: Math.max(0, Math.round(Number(data?.stock ?? 0))),
+                  data
+                });
+              } else {
+                liveOwnerProducts.set(cloudId, {
+                  exists: false,
+                  stock: null,
+                  data: null
+                });
+              }
+              if (vendorData) renderPortal();
+            },
+            (err) => {
+              console.warn("Owner product live snapshot warning:", cloudId, err?.message || err);
+            }
+          );
+          ownerProductUnsubs.set(cloudId, unsub);
+        }
+      }
+
+      for (const [existingId, unsub] of ownerProductUnsubs.entries()) {
+        if (!wantedIds.has(existingId)) {
+          try { unsub(); } catch (_) {}
+          ownerProductUnsubs.delete(existingId);
+          liveOwnerProducts.delete(existingId);
+        }
+      }
     }
 
     /**
@@ -1299,7 +1400,11 @@
       vendorCodeBadge.textContent = vendorData.vendorCode || activeVendorCode;
       tariffDisplay.textContent = formatTariffText();
 
-      statTotalStock.textContent = `${vendorData.summaryTotalStock ?? 0} pcs`;
+      const currentProductsList = getVendorProductsList(vendorData);
+      const liveTotalStock = currentProductsList.length > 0
+        ? currentProductsList.reduce((acc, item) => acc + getProductStock(item), 0)
+        : Math.max(0, Number(vendorData.summaryTotalStock ?? 0));
+      statTotalStock.textContent = `${liveTotalStock} pcs`;
       statTotalSold.textContent = `${vendorData.summaryTotalSold ?? 0} pcs`;
       const statSoldPeriodEl = document.getElementById("statSoldPeriod");
       if (statSoldPeriodEl) {
@@ -1815,7 +1920,13 @@
       pendingSummaryText.textContent = "Mohon tunggu, sedang menyimpan data ke Lapak...";
 
       const submissionId = ensureBatchSubmissionId();
-      const payload = {
+      const cleanNote = (deliveryNoteInput.value || "").trim().slice(0, 200);
+      const wibDateStr = getWibDateString();
+      const vendorProducts = getVendorProductsList(vendorData);
+      const productByLocalId = new Map(vendorProducts.map((p) => [getProductId(p), p]));
+      const hasAtomicStockAdditions = stockAdditionsPayload.length > 0;
+
+      const submissionPayload = {
         ownerUid: vendorData.ownerUid,
         vendorCode: vendorData.vendorCode,
         writeToken: activeWriteToken,
@@ -1823,13 +1934,81 @@
         newProducts: newProductsPayload,
         editedProducts: editedProductsPayload,
         stockAdditions: stockAdditionsPayload,
-        note: (deliveryNoteInput.value || "").trim().slice(0, 200),
+        note: cleanNote,
+        stockAppliedAtomically: hasAtomicStockAdditions,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       };
 
       try {
-        await setDoc(doc(activeDb, "lapak_vendor_submissions", submissionId), payload);
+        const batch = writeBatch(activeDb);
+
+        // 1. Atomic WriteBatch for every stock addition:
+        //    (a) Immutable deposit log in `supplier_logs/{logId}`
+        //    (b) Atomic `increment(Number(qty))` on `owners/{ownerUid}/products/{productId}.stock`
+        for (const addItem of stockAdditionsPayload) {
+          const prod = productByLocalId.get(addItem.localProductId);
+          const qty = Math.round(Number(addItem.addedQty));
+          if (!prod || qty <= 0) continue;
+
+          const cloudProductId = resolveCloudProductId(vendorData.vendorCode, prod);
+          const logId = `log_${submissionId}_${addItem.localProductId}`;
+          const logRef = doc(activeDb, "supplier_logs", logId);
+          batch.set(logRef, {
+            ownerUid: vendorData.ownerUid,
+            vendorCode: vendorData.vendorCode,
+            writeToken: activeWriteToken,
+            productId: cloudProductId,
+            localProductId: Number(addItem.localProductId),
+            productName: String(prod?.name || "Produk").trim().slice(0, 100),
+            supplierName: String(vendorData.sellerName || "Penyetor").trim().slice(0, 100),
+            unit: String(prod?.unit || "pcs").trim().slice(0, 20),
+            qty: Number(qty),
+            note: cleanNote,
+            cycleDate: wibDateStr,
+            timestamp: serverTimestamp(),
+            createdAt: serverTimestamp()
+          });
+
+          const ownerProdRef = doc(activeDb, "owners", vendorData.ownerUid, "products", cloudProductId);
+          const liveEntry = liveOwnerProducts.get(cloudProductId);
+          if (liveEntry && liveEntry.exists) {
+            batch.update(ownerProdRef, {
+              stock: increment(Number(qty)),
+              lastWriteToken: activeWriteToken,
+              updatedAt: serverTimestamp()
+            });
+          } else {
+            const pricing = resolveItemPricing(prod);
+            const baseExistingStock = Math.max(0, Math.round(Number(prod?.stock ?? prod?.currentStock ?? 0)));
+            batch.set(ownerProdRef, {
+              ownerUid: vendorData.ownerUid,
+              productId: cloudProductId,
+              vendorCode: vendorData.vendorCode,
+              localSellerId: Math.max(0, Math.round(Number(vendorData.localSellerId ?? 0))),
+              localProductId: Number(addItem.localProductId),
+              supplierName: String(vendorData.sellerName || "Penyetor").trim().slice(0, 100),
+              name: String(prod?.name || "Produk").trim().slice(0, 100),
+              category: String(prod?.category || "Makanan").trim().slice(0, 50),
+              unit: String(prod?.unit || "pcs").trim().slice(0, 20),
+              sellingPrice: Number(pricing.price),
+              basePrice: Number(pricing.sellerNet),
+              sellerShare: Number(pricing.sellerNet),
+              commission: Number(pricing.adminFee),
+              adminProfitPerUnit: Number(pricing.adminFee),
+              stock: baseExistingStock + Number(qty),
+              isActive: prod?.isActive !== false,
+              lastWriteToken: activeWriteToken,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            });
+          }
+        }
+
+        // 2. Write vendor submission in the same atomic batch for new products, edits & admin notification
+        batch.set(doc(activeDb, "lapak_vendor_submissions", submissionId), submissionPayload);
+
+        await batch.commit();
         lastSubmittedId = submissionId;
 
         // Immediately clear all draft queues & reset UI back to initial clean disabled state
@@ -1837,9 +2016,9 @@
         renderNewProducts();
         renderExistingProducts();
 
-        const successMsg = "✅ Data & stok kiriman berhasil dikirim ke Lapak! Aplikasi Admin akan menyinkronkan otomatis.";
+        const successMsg = "✅ Stok & data kiriman berhasil disimpan secara atomik ke server Lapak! Angka stok langsung diperbarui real-time.";
         showBanner("success", successMsg);
-        showSuccessToast("✅ Berhasil dikirim & disimpan ke Lapak!");
+        showSuccessToast("✅ Stok berhasil masuk & tercatat di server Lapak!");
         window.scrollTo({ top: 0, behavior: "smooth" });
       } catch (err) {
         console.error("Failed to submit vendor update:", err);
@@ -1857,23 +2036,25 @@
       }
     });
 
-    // --- Subscribe to Vendor Document (Real-Time onSnapshot with Primary -> Legacy DB Fallback) ---
-    function subscribeVendorDoc(normalizedCode, databaseId, allowLegacyFallback) {
+    // --- Subscribe to Vendor Document (Real-Time onSnapshot with Multi-DB Fallback Chain) ---
+    function subscribeVendorDoc(normalizedCode, candidateDbIds, dbIndex = 0) {
       if (unsubscribeVendor) {
         unsubscribeVendor();
         unsubscribeVendor = null;
       }
 
+      const databaseId = candidateDbIds[dbIndex] || PRIMARY_FIRESTORE_DATABASE_ID;
       const targetDb = getFirestoreById(databaseId);
       const vendorRef = doc(targetDb, "lapak_vendors", normalizedCode);
       unsubscribeVendor = onSnapshot(
         vendorRef,
         (snap) => {
           if (!snap.exists()) {
-            if (allowLegacyFallback && databaseId !== LEGACY_FIRESTORE_DATABASE_ID) {
-              subscribeVendorDoc(normalizedCode, LEGACY_FIRESTORE_DATABASE_ID, false);
+            if (dbIndex + 1 < candidateDbIds.length) {
+              subscribeVendorDoc(normalizedCode, candidateDbIds, dbIndex + 1);
               return;
             }
+            clearOwnerProductListeners();
             loadingCard.classList.add("hidden");
             vendorData = null;
             lastProductsPriceSignature = null;
@@ -1905,6 +2086,9 @@
           });
 
           vendorData = incomingData;
+          // Attach real-time onSnapshot listeners to `owners/{ownerUid}/products/{productId}`
+          syncOwnerProductListeners(incomingData.ownerUid, incomingData.vendorCode || normalizedCode, incomingProducts);
+
           portalContent.classList.remove("hidden");
           stickySubmitBar.classList.remove("hidden");
           renderPortal();
@@ -1926,6 +2110,7 @@
         unsubscribeVendor();
         unsubscribeVendor = null;
       }
+      clearOwnerProductListeners();
 
       const normalizedCode = cleanVendorCode(code);
       if (!isValidVendorCode(normalizedCode)) {
@@ -1957,8 +2142,10 @@
       hideBanner();
 
       const explicitDb = String(customDbId || "").trim();
-      const startDbId = explicitDb || PRIMARY_FIRESTORE_DATABASE_ID;
-      subscribeVendorDoc(normalizedCode, startDbId, !explicitDb);
+      const candidateDbIds = explicitDb
+        ? [explicitDb]
+        : [PRIMARY_FIRESTORE_DATABASE_ID, ...FALLBACK_FIRESTORE_DATABASE_IDS];
+      subscribeVendorDoc(normalizedCode, candidateDbIds, 0);
     }
 
     openPortalBtn.addEventListener("click", () => {

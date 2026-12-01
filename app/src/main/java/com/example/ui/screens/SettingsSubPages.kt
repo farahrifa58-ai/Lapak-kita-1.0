@@ -534,7 +534,9 @@ internal fun WebPortalSubPage(
     connectionTestOk: Boolean?,
     onSaveUrl: () -> Unit,
     onSyncAllVendors: () -> Unit,
-    onTestConnection: () -> Unit
+    onTestConnection: () -> Unit,
+    isRecoveringWebStock: Boolean = false,
+    onRequestRecoverWebStock: (() -> Unit)? = null
 ) {
     val lapakColors = LocalLapakColors.current
 
@@ -651,6 +653,42 @@ internal fun WebPortalSubPage(
                 }
                 Spacer(Modifier.width(5.dp))
                 Text("Uji Koneksi", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        if (onRequestRecoverWebStock != null) {
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = lapakColors.cardBorder)
+            Text(
+                text = "Pemulihan Darurat Stok",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Hitung ulang stok produk aktif dari seluruh riwayat setoran Web Supplier hari ini dikurangi total terjual di kasir.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            FilledTonalButton(
+                onClick = onRequestRecoverWebStock,
+                enabled = !isRecoveringWebStock && !isSyncingCloud,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_recover_stock_web_portal_subpage")
+            ) {
+                if (isRecoveringWebStock) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Memulihkan Stok...", fontWeight = FontWeight.Bold)
+                } else {
+                    Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pulihkan Stok dari Web Supplier", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -796,7 +834,9 @@ internal fun ResetStokSubPage(
     totalActiveProductsCount: Int,
     totalActiveStockQty: Int,
     isResettingStock: Boolean,
-    onRequestManualReset: () -> Unit
+    onRequestManualReset: () -> Unit,
+    isRecoveringWebStock: Boolean = false,
+    onRequestRecoverWebStock: (() -> Unit)? = null
 ) {
     val lapakColors = LocalLapakColors.current
     val formattedResetHour = OperationalCycleHelper.formatResetHour(autoResetHour)
@@ -946,6 +986,29 @@ internal fun ResetStokSubPage(
             }
             Spacer(Modifier.width(6.dp))
             Text("Reset Semua Stok ke 0 Sekarang", fontWeight = FontWeight.Bold)
+        }
+
+        if (onRequestRecoverWebStock != null) {
+            Spacer(Modifier.height(10.dp))
+            FilledTonalButton(
+                onClick = onRequestRecoverWebStock,
+                enabled = !isRecoveringWebStock && !isResettingStock,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_recover_stock_reset_subpage")
+            ) {
+                if (isRecoveringWebStock) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Memulihkan Stok...", fontWeight = FontWeight.Bold)
+                } else {
+                    Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pulihkan Stok dari Web Supplier", fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-lapakkit-65c0ab8b-8d4f-41f0-8c09-59a322290fea",
+      "database": "ai-studio-android-lapakkit-7ab39410-5c5b-4dc3-8e5d-f33342b70a0e",
       "rules": "firestore.rules"
     }
   ],

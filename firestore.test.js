@@ -820,5 +820,144 @@ test("User settings (Auto Tutup Buku & Kustomisasi Kasir) and daily_closings arc
   );
 });
 
+test("Authoritative owners/{ownerUid}/products & supplier_logs: Web Portal atomic WriteBatch increment, Cashier atomic decrement, and zero-trust isolation", async () => {
+  const path = require("node:path");
+  const rutDir = path.dirname(require.resolve("@firebase/rules-unit-testing"));
+  const firebaseCompat = require(require.resolve("firebase/compat/app", { paths: [rutDir] }));
+  require(require.resolve("firebase/compat/firestore", { paths: [rutDir] }));
+  const FieldValue = (firebaseCompat.default || firebaseCompat).firestore.FieldValue;
+  const adminADb = testEnv.authenticatedContext(ADMIN_A).firestore();
+  const adminBDb = testEnv.authenticatedContext(ADMIN_B).firestore();
+  const publicDb = testEnv.unauthenticatedContext().firestore();
+
+  const now = new Date(Date.now() - 4000);
+  const productId = `${VENDOR_CODE}_1`;
+
+  // Seed vendor + private auth secret owned by Admin A
+  await assertSucceeds(
+    adminADb.collection("lapak_vendors").doc(VENDOR_CODE).set(validVendorPayload(ADMIN_A, VENDOR_CODE, now))
+  );
+  await assertSucceeds(
+    adminADb
+      .collection("lapak_vendors")
+      .doc(VENDOR_CODE)
+      .collection("private")
+      .doc("auth")
+      .set(validAuthSecretPayload(ADMIN_A, WRITE_TOKEN, now))
+  );
+
+  // 1. Owner creates authoritative product doc
+  const ownerProdRefA = adminADb.collection("owners").doc(ADMIN_A).collection("products").doc(productId);
+  await assertSucceeds(
+    ownerProdRefA.set({
+      ownerUid: ADMIN_A,
+      productId,
+      vendorCode: VENDOR_CODE,
+      localSellerId: 1,
+      localProductId: 1,
+      supplierName: "Dapur Mama Farida",
+      name: "Burger Sapi Keju",
+      category: "Makanan",
+      unit: "pcs",
+      sellingPrice: 15000,
+      basePrice: 13000,
+      sellerShare: 13000,
+      commission: 2000,
+      adminProfitPerUnit: 2000,
+      stock: 5,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner can list & read own products; public can get exact doc for onSnapshot but CANNOT list; Admin B cannot list or write
+  await assertSucceeds(adminADb.collection("owners").doc(ADMIN_A).collection("products").get());
+  await assertSucceeds(publicDb.collection("owners").doc(ADMIN_A).collection("products").doc(productId).get());
+  await assertFails(publicDb.collection("owners").doc(ADMIN_A).collection("products").get());
+  await assertFails(adminBDb.collection("owners").doc(ADMIN_A).collection("products").get());
+
+  // 2. Web Portal Supplier executes atomic WriteBatch:
+  //    (a) creates immutable supplier_logs/{logId}
+  //    (b) atomically increments owners/{ownerUid}/products/{productId}.stock by +10
+  const batch = publicDb.batch();
+  const logRef = publicDb.collection("supplier_logs").doc("log_atomic_001");
+  const publicProdRef = publicDb.collection("owners").doc(ADMIN_A).collection("products").doc(productId);
+  const batchTime = new Date(Date.now() - 2000);
+  batch.set(logRef, {
+    ownerUid: ADMIN_A,
+    vendorCode: VENDOR_CODE,
+    writeToken: WRITE_TOKEN,
+    productId,
+    localProductId: 1,
+    productName: "Burger Sapi Keju",
+    supplierName: "Dapur Mama Farida",
+    unit: "pcs",
+    qty: 10,
+    note: "Kiriman pagi",
+    cycleDate: "2026-11-30",
+    timestamp: batchTime,
+    createdAt: batchTime,
+  });
+  batch.update(publicProdRef, {
+    stock: FieldValue.increment(10),
+    lastWriteToken: WRITE_TOKEN,
+    updatedAt: batchTime,
+  });
+  await assertSucceeds(batch.commit());
+
+  // Verify stock became 5 + 10 = 15
+  const afterWebSnap = await ownerProdRefA.get();
+  if (afterWebSnap.data().stock !== 15) {
+    throw new Error(`Expected stock 15 after Web Portal increment, got ${afterWebSnap.data().stock}`);
+  }
+
+  // 3. Cashier (Owner) atomically decrements stock on checkout via FieldValue.increment(-4)
+  await assertSucceeds(
+    ownerProdRefA.update({
+      stock: FieldValue.increment(-4),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  const afterSaleSnap = await ownerProdRefA.get();
+  if (afterSaleSnap.data().stock !== 11) {
+    throw new Error(`Expected stock 11 after Cashier decrement, got ${afterSaleSnap.data().stock}`);
+  }
+
+  // 4. Web Portal negative/reset decrement, invalid token, and price tampering MUST FAIL
+  await assertFails(
+    publicProdRef.update({
+      stock: FieldValue.increment(-2),
+      lastWriteToken: WRITE_TOKEN,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    publicProdRef.update({
+      stock: FieldValue.increment(5),
+      lastWriteToken: "wrong_token_99999999",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    publicProdRef.update({
+      stock: FieldValue.increment(5),
+      sellingPrice: 1,
+      lastWriteToken: WRITE_TOKEN,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 5. supplier_logs: Owner can query own logs for Emergency Recovery; updates are immutable (blocked); cross-owner blocked
+  await assertSucceeds(adminADb.collection("supplier_logs").where("ownerUid", "==", ADMIN_A).get());
+  await assertFails(adminBDb.collection("supplier_logs").where("ownerUid", "==", ADMIN_A).get());
+  await assertFails(publicDb.collection("supplier_logs").doc("log_atomic_001").get());
+  await assertFails(
+    adminADb.collection("supplier_logs").doc("log_atomic_001").update({
+      qty: 99,
+    })
+  );
+});
+
 
 

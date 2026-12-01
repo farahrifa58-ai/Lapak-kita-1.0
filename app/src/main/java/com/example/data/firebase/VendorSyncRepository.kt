@@ -3,6 +3,7 @@ package com.example.data.firebase
 import android.util.Log
 import com.example.data.model.AdminFeeCalculator
 import com.example.data.model.AppSettings
+import com.example.data.model.Seller
 import com.example.data.model.ShopProfile
 import com.example.data.model.VendorCodeGenerator
 import com.example.data.repository.ProductDetailItem
@@ -56,15 +57,62 @@ data class VendorSubmissionRemote(
     val editedProducts: List<WebEditedProductPayload>,
     val stockAdditions: List<WebStockAdditionPayload>,
     val note: String,
-    val createdAtMillis: Long
+    val createdAtMillis: Long,
+    val stockAppliedAtomically: Boolean = false
+)
+
+data class CloudOwnerProductRecord(
+    val productId: String,
+    val ownerUid: String,
+    val vendorCode: String,
+    val localSellerId: Long,
+    val localProductId: Long,
+    val supplierName: String,
+    val name: String,
+    val category: String,
+    val unit: String,
+    val sellingPrice: Double,
+    val basePrice: Double,
+    val sellerShare: Double,
+    val commission: Double,
+    val adminProfitPerUnit: Double,
+    val stock: Int,
+    val isActive: Boolean,
+    val updatedAtMillis: Long
+)
+
+data class CloudSupplierLogRecord(
+    val logId: String,
+    val ownerUid: String,
+    val vendorCode: String,
+    val productId: String,
+    val localProductId: Long,
+    val productName: String,
+    val supplierName: String,
+    val unit: String,
+    val qty: Int,
+    val note: String,
+    val cycleDate: String,
+    val timestampMillis: Long
 )
 
 class VendorSyncRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
+    companion object {
+        fun buildCloudProductId(vendorCode: String, localProductId: Long): String {
+            val cleanCode = vendorCode.trim().uppercase().replace(Regex("[^A-Z0-9\\-]"), "")
+            return "${cleanCode}_${localProductId.coerceAtLeast(0L)}"
+        }
+    }
+
     private val vendorsCollection = db.collection("lapak_vendors")
     private val submissionsCollection = db.collection("lapak_vendor_submissions")
+    private val supplierLogsCollection = db.collection("supplier_logs")
+
+    private fun ownerProductsCollection(ownerUid: String) =
+        db.collection("owners").document(ownerUid).collection("products")
 
     private fun requireMatchingUserId(expectedUid: String? = null): String {
         val activeUid = auth.currentUser?.uid
@@ -81,7 +129,9 @@ class VendorSyncRepository(
         shopProfile: ShopProfile,
         appSettings: AppSettings,
         lastProcessedSubmissionId: String = "",
-        expectedUid: String? = null
+        expectedUid: String? = null,
+        authoritativeStockByProductId: Map<String, Int> = emptyMap(),
+        allowStockOverwrite: Boolean = false
     ): Result<Unit> {
         val seller = sellerDetail.seller
         val vendorCode = seller.vendorCode.trim().uppercase()
@@ -101,32 +151,6 @@ class VendorSyncRepository(
         val safeSellerName = seller.name.trim().ifEmpty { "Penyetor" }.take(100)
         val safeStatus = seller.status.name.takeIf { it in setOf("AKTIF", "LIBUR", "NONAKTIF") } ?: "AKTIF"
 
-        val productMaps = sellerProducts.take(100).map { detail ->
-            val p = detail.product
-            val safePrice = p.sellingPrice.coerceAtLeast(0.0)
-            val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
-            val safeAdminProfit = (safePrice - safeShare).coerceAtLeast(0.0)
-            val safeStock = detail.currentStock.coerceAtLeast(0)
-            mapOf(
-                "id" to p.id,
-                "localProductId" to p.id,
-                "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
-                "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
-                "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
-                "sellingPrice" to safePrice,
-                "basePrice" to safeShare,
-                "sellerShare" to safeShare,
-                "commission" to safeAdminProfit,
-                "adminProfitPerUnit" to safeAdminProfit,
-                "stock" to safeStock,
-                "currentStock" to safeStock,
-                "soldCount" to detail.todaySoldCount.coerceAtLeast(0),
-                "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
-                "lifetimeSoldCount" to detail.soldCount.coerceAtLeast(0),
-                "isActive" to p.isActive
-            )
-        }
-
         val currentCycleTotalSold = sellerProducts.sumOf { it.todaySoldCount.coerceAtLeast(0) }
 
         val vendorPath = "lapak_vendors/$vendorCode"
@@ -139,6 +163,7 @@ class VendorSyncRepository(
                 val existingVendor = vendorRef.get().await()
                 val preservedCreatedAt: Any
                 val preservedSubmissionId: String
+                val existingVendorStockByLocalId = mutableMapOf<Long, Int>()
 
                 if (existingVendor.exists()) {
                     val existingOwner = existingVendor.getString("ownerUid")
@@ -149,13 +174,62 @@ class VendorSyncRepository(
                     preservedSubmissionId = lastProcessedSubmissionId.ifBlank {
                         existingVendor.getString("lastProcessedSubmissionId").orEmpty()
                     }.take(128)
+                    val rawExistingProducts = existingVendor.get("products") as? List<*> ?: emptyList<Any>()
+                    for (entry in rawExistingProducts) {
+                        val map = entry as? Map<*, *> ?: continue
+                        val localId = (map["localProductId"] as? Number)?.toLong()
+                            ?: (map["id"] as? Number)?.toLong()
+                            ?: continue
+                        val st = (map["stock"] as? Number)?.toInt()
+                            ?: (map["currentStock"] as? Number)?.toInt()
+                            ?: continue
+                        existingVendorStockByLocalId[localId] = st.coerceAtLeast(0)
+                    }
                 } else {
                     preservedCreatedAt = FieldValue.serverTimestamp()
                     preservedSubmissionId = lastProcessedSubmissionId.take(128)
                 }
 
-                // Full clean set() overwrite (NO merge) so the `products` array and all fields
-                // are replaced cleanly without any leftover legacy fields.
+                var summaryTotalStock = 0
+                val productMaps = sellerProducts.take(100).map { detail ->
+                    val p = detail.product
+                    val safePrice = p.sellingPrice.coerceAtLeast(0.0)
+                    val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
+                    val safeAdminProfit = (safePrice - safeShare).coerceAtLeast(0.0)
+                    val cloudProductId = buildCloudProductId(vendorCode, p.id)
+                    val localStock = detail.currentStock.coerceAtLeast(0)
+                    val safeStock = when {
+                        allowStockOverwrite -> localStock
+                        authoritativeStockByProductId.containsKey(cloudProductId) ->
+                            authoritativeStockByProductId[cloudProductId]!!.coerceAtLeast(0)
+                        localStock == 0 && (existingVendorStockByLocalId[p.id] ?: 0) > 0 ->
+                            existingVendorStockByLocalId[p.id]!!
+                        else -> localStock
+                    }
+                    summaryTotalStock += safeStock
+                    mapOf(
+                        "id" to p.id,
+                        "localProductId" to p.id,
+                        "productId" to cloudProductId,
+                        "cloudProductId" to cloudProductId,
+                        "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
+                        "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
+                        "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
+                        "sellingPrice" to safePrice,
+                        "basePrice" to safeShare,
+                        "sellerShare" to safeShare,
+                        "commission" to safeAdminProfit,
+                        "adminProfitPerUnit" to safeAdminProfit,
+                        "stock" to safeStock,
+                        "currentStock" to safeStock,
+                        "soldCount" to detail.todaySoldCount.coerceAtLeast(0),
+                        "todaySoldCount" to detail.todaySoldCount.coerceAtLeast(0),
+                        "lifetimeSoldCount" to detail.soldCount.coerceAtLeast(0),
+                        "isActive" to p.isActive
+                    )
+                }
+
+                // Full clean set() overwrite (NO merge) with authoritative live stock preserved
                 val fullPayload = mapOf(
                     "ownerUid" to uid,
                     "vendorCode" to vendorCode,
@@ -165,7 +239,7 @@ class VendorSyncRepository(
                     "sellerStatus" to safeStatus,
                     "adminFeeType" to feeType,
                     "adminFeeValue" to feeValue,
-                    "summaryTotalStock" to sellerDetail.totalStock.coerceAtLeast(0),
+                    "summaryTotalStock" to summaryTotalStock.coerceAtLeast(0),
                     "summaryTotalSold" to currentCycleTotalSold,
                     "summaryUnpaidBalance" to sellerDetail.remainingBalance.coerceAtLeast(0.0),
                     "products" to productMaps,
@@ -354,6 +428,8 @@ class VendorSyncRepository(
             WebStockAdditionPayload(localId, addedQty)
         }
 
+        val stockAppliedAtomically = doc.getBoolean("stockAppliedAtomically") ?: false
+
         return VendorSubmissionRemote(
             submissionId = doc.id,
             ownerUid = ownerUid,
@@ -363,7 +439,414 @@ class VendorSyncRepository(
             editedProducts = editedProducts,
             stockAdditions = stockAdditions,
             note = note,
-            createdAtMillis = createdAtMillis
+            createdAtMillis = createdAtMillis,
+            stockAppliedAtomically = stockAppliedAtomically
+        )
+    }
+
+    // =========================================================================
+    // AUTHORITATIVE PRODUCT STOCK COLLECTION: `owners/{ownerUid}/products/{productId}`
+    // & SUPPLIER DEPOSIT LOGS: `supplier_logs/{logId}`
+    // =========================================================================
+
+    private fun buildOwnerProductCreatePayload(
+        ownerUid: String,
+        seller: Seller,
+        detail: ProductDetailItem,
+        initialStock: Int
+    ): Map<String, Any> {
+        val vendorCode = seller.vendorCode.trim().uppercase()
+        val p = detail.product
+        val productId = buildCloudProductId(vendorCode, p.id)
+        val safePrice = p.sellingPrice.coerceAtLeast(0.0)
+        val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
+        val safeCommission = (safePrice - safeShare).coerceAtLeast(0.0)
+        return mapOf(
+            "ownerUid" to ownerUid,
+            "productId" to productId,
+            "vendorCode" to vendorCode,
+            "localSellerId" to seller.id.coerceAtLeast(0L),
+            "localProductId" to p.id.coerceAtLeast(0L),
+            "supplierName" to seller.name.trim().ifEmpty { "Penyetor" }.take(100),
+            "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
+            "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
+            "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
+            "sellingPrice" to safePrice,
+            "basePrice" to safeShare,
+            "sellerShare" to safeShare,
+            "commission" to safeCommission,
+            "adminProfitPerUnit" to safeCommission,
+            "stock" to initialStock.coerceAtLeast(0),
+            "isActive" to p.isActive,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    /**
+     * Syncs product metadata (name, price, commission, category, unit, supplierName, isActive)
+     * to `owners/{ownerUid}/products/{productId}` WITHOUT EVER overwriting `stock` on existing docs.
+     * Creates missing docs with current local stock ONLY if the cloud document does not exist yet.
+     */
+    suspend fun syncOwnerProductsMetadataWithoutOverwritingStock(
+        sellerDetail: SellerDetailItem,
+        sellerProducts: List<ProductDetailItem>,
+        expectedUid: String? = null
+    ): Result<Map<String, Int>> {
+        val seller = sellerDetail.seller
+        val vendorCode = seller.vendorCode.trim().uppercase()
+        if (!VendorCodeGenerator.isValidVendorCode(vendorCode)) {
+            return Result.success(emptyMap())
+        }
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+
+        val resolvedCloudStocks = mutableMapOf<String, Int>()
+        return try {
+            withTimeout(12_000L) {
+                val col = ownerProductsCollection(uid)
+                for (detail in sellerProducts.take(100)) {
+                    val p = detail.product
+                    val productId = buildCloudProductId(vendorCode, p.id)
+                    val docRef = col.document(productId)
+                    val existing = docRef.get().await()
+                    val safePrice = p.sellingPrice.coerceAtLeast(0.0)
+                    val safeShare = p.sellerShare.coerceIn(0.0, safePrice)
+                    val safeCommission = (safePrice - safeShare).coerceAtLeast(0.0)
+                    if (!existing.exists()) {
+                        val initStock = detail.currentStock.coerceAtLeast(0)
+                        docRef.set(buildOwnerProductCreatePayload(uid, seller, detail, initStock)).await()
+                        resolvedCloudStocks[productId] = initStock
+                    } else {
+                        // STRICTLY metadata-only update — NEVER touch `stock` field!
+                        val existingStock = (existing.getLong("stock") ?: 0L).toInt().coerceAtLeast(0)
+                        resolvedCloudStocks[productId] = existingStock
+                        docRef.update(
+                            mapOf(
+                                "localSellerId" to seller.id.coerceAtLeast(0L),
+                                "localProductId" to p.id.coerceAtLeast(0L),
+                                "supplierName" to seller.name.trim().ifEmpty { "Penyetor" }.take(100),
+                                "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
+                                "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
+                                "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
+                                "sellingPrice" to safePrice,
+                                "basePrice" to safeShare,
+                                "sellerShare" to safeShare,
+                                "commission" to safeCommission,
+                                "adminProfitPerUnit" to safeCommission,
+                                "isActive" to p.isActive,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+                }
+            }
+            Result.success(resolvedCloudStocks)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("VendorSyncRepository", "Metadata-only owner product sync warning: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically increments or decrements `stock` on `owners/{ownerUid}/products/{productId}`
+     * using `FieldValue.increment(delta)` (e.g., `-qtyTerjual` on Cashier checkout, `+qty` on restock/cancel).
+     */
+    suspend fun incrementOwnerProductStock(
+        vendorCode: String,
+        localProductId: Long,
+        delta: Long,
+        fallbackSeller: Seller? = null,
+        fallbackProduct: ProductDetailItem? = null,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        if (delta == 0L) return Result.success(Unit)
+        val cleanCode = vendorCode.trim().uppercase()
+        if (!VendorCodeGenerator.isValidVendorCode(cleanCode) || localProductId <= 0L) {
+            return Result.success(Unit)
+        }
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+
+        val productId = buildCloudProductId(cleanCode, localProductId)
+        val path = "owners/$uid/products/$productId"
+        val docRef = ownerProductsCollection(uid).document(productId)
+        return try {
+            val existing = docRef.get().await()
+            if (existing.exists()) {
+                docRef.update(
+                    mapOf(
+                        "stock" to FieldValue.increment(delta),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else if (fallbackSeller != null && fallbackProduct != null) {
+                val initStock = fallbackProduct.currentStock.coerceAtLeast(0)
+                docRef.set(buildOwnerProductCreatePayload(uid, fallbackSeller, fallbackProduct, initStock)).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            Log.e("VendorSyncRepository", "Atomic stock increment failed for $path: ${e.message}", e)
+            runCatching { handleFirestoreError(e, OperationType.UPDATE, path) }
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e("VendorSyncRepository", "Atomic stock increment failed for $path", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Explicitly sets `stock` on `owners/{ownerUid}/products/{productId}`.
+     * MUST ONLY be invoked for explicit Admin stock adjustments, explicit Daily Reset / Closing RESET_ZERO,
+     * and Emergency Web Supplier Stock Recovery — NEVER on app startup, login, or metadata edits.
+     */
+    suspend fun setOwnerProductStockExplicitly(
+        vendorCode: String,
+        localProductId: Long,
+        targetStock: Int,
+        fallbackSeller: Seller? = null,
+        fallbackProduct: ProductDetailItem? = null,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        val cleanCode = vendorCode.trim().uppercase()
+        if (!VendorCodeGenerator.isValidVendorCode(cleanCode) || localProductId <= 0L) {
+            return Result.success(Unit)
+        }
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+
+        val safeTarget = targetStock.coerceAtLeast(0)
+        val productId = buildCloudProductId(cleanCode, localProductId)
+        val path = "owners/$uid/products/$productId"
+        val docRef = ownerProductsCollection(uid).document(productId)
+        return try {
+            val existing = docRef.get().await()
+            if (existing.exists()) {
+                docRef.update(
+                    mapOf(
+                        "stock" to safeTarget,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else if (fallbackSeller != null && fallbackProduct != null) {
+                docRef.set(buildOwnerProductCreatePayload(uid, fallbackSeller, fallbackProduct, safeTarget)).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            Log.e("VendorSyncRepository", "Explicit stock set failed for $path: ${e.message}", e)
+            runCatching { handleFirestoreError(e, OperationType.UPDATE, path) }
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e("VendorSyncRepository", "Explicit stock set failed for $path", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteOwnerProduct(
+        vendorCode: String,
+        localProductId: Long,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        val cleanCode = vendorCode.trim().uppercase()
+        if (!VendorCodeGenerator.isValidVendorCode(cleanCode) || localProductId <= 0L) {
+            return Result.success(Unit)
+        }
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (_: Exception) {
+            return Result.success(Unit)
+        }
+        val productId = buildCloudProductId(cleanCode, localProductId)
+        return try {
+            ownerProductsCollection(uid).document(productId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun observeOwnerProductsWithMetadata(ownerUid: String): Flow<CloudSnapshotBatch<CloudOwnerProductRecord>> {
+        if (ownerUid.isBlank()) return emptyFlow()
+        val path = "owners/$ownerUid/products"
+        return ownerProductsCollection(ownerUid)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { snapshot ->
+                CloudSnapshotBatch(
+                    items = snapshot.documents.mapNotNull { parseOwnerProduct(it) },
+                    isFromCache = snapshot.metadata.isFromCache
+                )
+            }
+            .catch { cause ->
+                if (cause is CancellationException && cause.cause == null) throw cause
+                val rootError = (cause as? CancellationException)?.cause ?: cause
+                handleFirestoreError(rootError, OperationType.LIST, path)
+            }
+    }
+
+    suspend fun fetchOwnerProductsDirect(expectedUid: String? = null): Result<List<CloudOwnerProductRecord>> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "owners/$uid/products"
+        return try {
+            val snap = ownerProductsCollection(uid).get().await()
+            Result.success(snap.documents.mapNotNull { parseOwnerProduct(it) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            try {
+                handleFirestoreError(e, OperationType.LIST, path)
+            } catch (wrapped: IllegalStateException) {
+                Result.failure(wrapped)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchSupplierLogsForOwner(expectedUid: String? = null): Result<List<CloudSupplierLogRecord>> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "supplier_logs"
+        return try {
+            val snap = supplierLogsCollection
+                .whereEqualTo("ownerUid", uid)
+                .get()
+                .await()
+            val logs = snap.documents.mapNotNull { parseSupplierLog(it) }
+                .sortedBy { it.timestampMillis }
+            Result.success(logs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            try {
+                handleFirestoreError(e, OperationType.LIST, path)
+            } catch (wrapped: IllegalStateException) {
+                Result.failure(wrapped)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchAllVendorSubmissionsForOwner(expectedUid: String? = null): Result<List<VendorSubmissionRemote>> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "lapak_vendor_submissions"
+        return try {
+            val snap = submissionsCollection
+                .whereEqualTo("ownerUid", uid)
+                .get()
+                .await()
+            val subs = snap.documents.mapNotNull { parseSubmission(it) }
+                .sortedBy { it.createdAtMillis }
+            Result.success(subs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            try {
+                handleFirestoreError(e, OperationType.LIST, path)
+            } catch (wrapped: IllegalStateException) {
+                Result.failure(wrapped)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun parseOwnerProduct(doc: DocumentSnapshot): CloudOwnerProductRecord? {
+        val ownerUid = doc.getString("ownerUid") ?: return null
+        val vendorCode = doc.getString("vendorCode")?.trim()?.uppercase() ?: return null
+        val name = doc.getString("name")?.trim().orEmpty()
+        if (name.isEmpty()) return null
+        val productId = doc.getString("productId")?.trim().orEmpty().ifEmpty { doc.id }
+        val sellingPrice = (doc.get("sellingPrice") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        val sellerShare = (doc.get("sellerShare") as? Number)?.toDouble()
+            ?: (doc.get("basePrice") as? Number)?.toDouble()
+            ?: sellingPrice
+        val commission = (doc.get("adminProfitPerUnit") as? Number)?.toDouble()
+            ?: (doc.get("commission") as? Number)?.toDouble()
+            ?: (sellingPrice - sellerShare).coerceAtLeast(0.0)
+        val stock = (doc.get("stock") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
+        val updatedAtMillis = doc.getTimestamp(
+            "updatedAt",
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        )?.toDate()?.time ?: 0L
+
+        return CloudOwnerProductRecord(
+            productId = productId,
+            ownerUid = ownerUid,
+            vendorCode = vendorCode,
+            localSellerId = (doc.get("localSellerId") as? Number)?.toLong() ?: 0L,
+            localProductId = (doc.get("localProductId") as? Number)?.toLong() ?: 0L,
+            supplierName = doc.getString("supplierName")?.trim().orEmpty().ifEmpty { "Penyetor" },
+            name = name,
+            category = doc.getString("category")?.trim().orEmpty().ifEmpty { "Makanan" },
+            unit = doc.getString("unit")?.trim().orEmpty().ifEmpty { "pcs" },
+            sellingPrice = sellingPrice,
+            basePrice = sellerShare.coerceIn(0.0, sellingPrice),
+            sellerShare = sellerShare.coerceIn(0.0, sellingPrice),
+            commission = commission.coerceAtLeast(0.0),
+            adminProfitPerUnit = commission.coerceAtLeast(0.0),
+            stock = stock,
+            isActive = doc.getBoolean("isActive") ?: true,
+            updatedAtMillis = updatedAtMillis
+        )
+    }
+
+    private fun parseSupplierLog(doc: DocumentSnapshot): CloudSupplierLogRecord? {
+        val ownerUid = doc.getString("ownerUid") ?: return null
+        val vendorCode = doc.getString("vendorCode")?.trim()?.uppercase() ?: return null
+        val qty = (doc.get("qty") as? Number)?.toInt() ?: return null
+        if (qty <= 0) return null
+        val timestampMillis = doc.getTimestamp(
+            "timestamp",
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        )?.toDate()?.time
+            ?: doc.getTimestamp(
+                "createdAt",
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.toDate()?.time
+            ?: 0L
+
+        return CloudSupplierLogRecord(
+            logId = doc.id,
+            ownerUid = ownerUid,
+            vendorCode = vendorCode,
+            productId = doc.getString("productId")?.trim().orEmpty(),
+            localProductId = (doc.get("localProductId") as? Number)?.toLong() ?: 0L,
+            productName = doc.getString("productName")?.trim().orEmpty(),
+            supplierName = doc.getString("supplierName")?.trim().orEmpty(),
+            unit = doc.getString("unit")?.trim().orEmpty().ifEmpty { "pcs" },
+            qty = qty,
+            note = doc.getString("note").orEmpty(),
+            cycleDate = doc.getString("cycleDate").orEmpty(),
+            timestampMillis = timestampMillis
         )
     }
 }
