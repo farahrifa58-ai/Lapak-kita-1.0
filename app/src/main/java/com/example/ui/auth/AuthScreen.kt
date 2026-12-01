@@ -42,6 +42,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -52,6 +55,7 @@ import com.example.config.LicenseStorage
 import com.example.data.firebase.ActivationAuthRepository
 import com.example.data.firebase.CodeAvailabilityResult
 import com.example.data.firebase.DeviceAutoRestoreHint
+import com.example.data.firebase.EmailAuthResult
 import com.example.data.firebase.LoginDeviceCheckResult
 import com.example.data.firebase.UserProfileDoc
 import com.example.ui.components.NeuCard
@@ -92,7 +96,10 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var statusStep by remember { mutableStateOf<String?>(null) }
-    var pendingPrimaryDiagnostic by remember { mutableStateOf<String?>(null) }
+    var emailInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var isPasswordVisible by remember { mutableStateOf(false) }
+    var authInfoMessage by remember { mutableStateOf<String?>(null) }
 
     suspend fun completeFirebaseUserVerification() {
         val fbUser = Firebase.auth.currentUser
@@ -169,43 +176,37 @@ fun AuthScreen(
         }
     }
 
-    val legacyGoogleSignInLauncher = rememberLauncherForActivityResult(
+    val googleSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { activityResult ->
         scope.launch {
-            val primaryDiag = pendingPrimaryDiagnostic
             statusStep = "Memverifikasi kredensial Google..."
             try {
                 when (
-                    val legacyOutcome = GoogleAuthHelper.handleLegacyGoogleSignInResult(
+                    val outcome = GoogleAuthHelper.handleGoogleSignInResult(
                         resultCode = activityResult.resultCode,
-                        data = activityResult.data,
-                        primaryDiagnostic = primaryDiag
+                        data = activityResult.data
                     )
                 ) {
                     is GoogleSignInOutcome.Success -> {
                         completeFirebaseUserVerification()
                     }
                     is GoogleSignInOutcome.Error -> {
-                        onSetAuthError(legacyOutcome.message)
+                        onSetAuthError(outcome.message)
                     }
                     is GoogleSignInOutcome.Cancelled -> {
-                        if (!legacyOutcome.diagnosticNote.isNullOrBlank()) {
-                            onSetAuthError(legacyOutcome.diagnosticNote)
+                        if (!outcome.diagnosticNote.isNullOrBlank()) {
+                            onSetAuthError(outcome.diagnosticNote)
                         }
-                    }
-                    is GoogleSignInOutcome.FallbackToLegacySignIn -> {
-                        onSetAuthError(legacyOutcome.primaryDiagnostic)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 onSetAuthError(
-                    "[Kesalahan Fallback Login — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal memproses login Google."}"
+                    "[Kesalahan Login Google — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal memproses hasil login Google."}"
                 )
             } finally {
-                pendingPrimaryDiagnostic = null
                 isLoading = false
                 statusStep = null
                 onAuthFlowRunningChange(false)
@@ -217,56 +218,131 @@ fun AuthScreen(
         if (isLoading) return
         scope.launch {
             onSetAuthError(null)
+            authInfoMessage = null
             isLoading = true
             statusStep = "Membuka pemilih akun Google..."
             onAuthFlowRunningChange(true)
-            var launchedLegacyFallback = false
+            var launchedPicker = false
 
             try {
-                when (val outcome = GoogleAuthHelper.signInWithGoogle(context)) {
-                    is GoogleSignInOutcome.Cancelled -> {
-                        if (!outcome.diagnosticNote.isNullOrBlank()) {
-                            onSetAuthError(outcome.diagnosticNote)
-                        }
-                    }
-                    is GoogleSignInOutcome.Error -> {
-                        onSetAuthError(outcome.message)
-                    }
-                    is GoogleSignInOutcome.FallbackToLegacySignIn -> {
-                        pendingPrimaryDiagnostic = outcome.primaryDiagnostic
-                        statusStep = "Membuka Google Sign-In (Mode Kompatibilitas)..."
-                        val intentResult = GoogleAuthHelper.prepareLegacyGoogleSignInIntent(context)
-                        intentResult.fold(
-                            onSuccess = { signInIntent ->
-                                launchedLegacyFallback = true
-                                legacyGoogleSignInLauncher.launch(signInIntent)
-                            },
-                            onFailure = { fallbackErr ->
-                                pendingPrimaryDiagnostic = null
-                                onSetAuthError(
-                                    "[Gagal Membuka Google Sign-In] ${fallbackErr.localizedMessage ?: fallbackErr.javaClass.simpleName}\n\n" +
-                                        "Detail awal (Credential Manager): ${outcome.primaryDiagnostic}"
-                                )
-                            }
+                val intentResult = GoogleAuthHelper.prepareGoogleSignInIntent(context)
+                intentResult.fold(
+                    onSuccess = { signInIntent ->
+                        launchedPicker = true
+                        googleSignInLauncher.launch(signInIntent)
+                    },
+                    onFailure = { err ->
+                        onSetAuthError(
+                            err.message
+                                ?: "[Gagal Membuka Google Sign-In — ${err.javaClass.simpleName}] Tidak dapat membuka pemilih akun Google."
                         )
                     }
-                    is GoogleSignInOutcome.Success -> {
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Kesalahan Autentikasi — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Terjadi kesalahan saat membuka Google Sign-In."}"
+                )
+            } finally {
+                if (!launchedPicker) {
+                    isLoading = false
+                    statusStep = null
+                    onAuthFlowRunningChange(false)
+                }
+            }
+        }
+    }
+
+    fun handleEmailSignInClick() {
+        if (isLoading) return
+        scope.launch {
+            onSetAuthError(null)
+            authInfoMessage = null
+            isLoading = true
+            statusStep = "Masuk dengan Email..."
+            onAuthFlowRunningChange(true)
+            try {
+                when (val result = activationAuthRepository.signInWithEmailAndPassword(emailInput, passwordInput)) {
+                    is EmailAuthResult.Success -> {
                         completeFirebaseUserVerification()
+                    }
+                    is EmailAuthResult.Error -> {
+                        onSetAuthError(result.message)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 onSetAuthError(
-                    "[Kesalahan Autentikasi — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Terjadi kesalahan saat masuk dengan akun Google."}"
+                    "[Kesalahan Login Email — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal masuk dengan email."}"
                 )
             } finally {
-                if (!launchedLegacyFallback) {
-                    pendingPrimaryDiagnostic = null
-                    isLoading = false
-                    statusStep = null
-                    onAuthFlowRunningChange(false)
+                isLoading = false
+                statusStep = null
+                onAuthFlowRunningChange(false)
+            }
+        }
+    }
+
+    fun handleEmailRegisterClick() {
+        if (isLoading) return
+        scope.launch {
+            onSetAuthError(null)
+            authInfoMessage = null
+            isLoading = true
+            statusStep = "Mendaftarkan akun baru..."
+            onAuthFlowRunningChange(true)
+            try {
+                when (val result = activationAuthRepository.createUserWithEmailAndPassword(emailInput, passwordInput)) {
+                    is EmailAuthResult.Success -> {
+                        completeFirebaseUserVerification()
+                    }
+                    is EmailAuthResult.Error -> {
+                        onSetAuthError(result.message)
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Kesalahan Pendaftaran — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal mendaftarkan akun baru."}"
+                )
+            } finally {
+                isLoading = false
+                statusStep = null
+                onAuthFlowRunningChange(false)
+            }
+        }
+    }
+
+    fun handleForgotPasswordClick() {
+        if (isLoading) return
+        scope.launch {
+            onSetAuthError(null)
+            authInfoMessage = null
+            isLoading = true
+            statusStep = "Mengirim link reset password..."
+            try {
+                val res = activationAuthRepository.sendPasswordResetEmail(emailInput)
+                res.fold(
+                    onSuccess = { msg ->
+                        authInfoMessage = msg
+                        Toast.makeText(context, "Link reset password terkirim!", Toast.LENGTH_LONG).show()
+                    },
+                    onFailure = { err ->
+                        onSetAuthError(err.message ?: "Gagal mengirim link reset password.")
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Reset Password — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal mengirim link reset password."}"
+                )
+            } finally {
+                isLoading = false
+                statusStep = null
             }
         }
     }
@@ -352,7 +428,7 @@ fun AuthScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Pilih akun Google Anda untuk masuk langsung ke Dashboard atau mengaktifkan lisensi baru.",
+                            text = "Masuk dengan akun Google atau Email & Password untuk membuka Dashboard atau mengaktifkan lisensi baru.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -403,7 +479,58 @@ fun AuthScreen(
                             )
                         }
 
-                        Spacer(Modifier.height(22.dp))
+                        // Persistent Info / Success Banner (e.g. Password Reset Email Sent)
+                        if (!authInfoMessage.isNullOrBlank()) {
+                            Spacer(Modifier.height(14.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(lapakColors.omzetCardBg)
+                                    .border(
+                                        width = 1.dp,
+                                        color = lapakColors.omzetCardAccent.copy(alpha = 0.35f),
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp)
+                                    .testTag("auth_info_banner")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircleOutline,
+                                        contentDescription = "Informasi",
+                                        tint = lapakColors.omzetCardAccent,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(19.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = authInfoMessage.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { authInfoMessage = null },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Tutup info",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(20.dp))
 
                         // Primary Google Sign-In Button (Neumorphic Raised Pill with Google "G" Logo)
                         Box(
@@ -457,6 +584,185 @@ fun AuthScreen(
                                         color = MaterialTheme.colorScheme.onPrimary
                                     )
                                 }
+                            }
+                        }
+
+                        Spacer(Modifier.height(18.dp))
+
+                        // Divider between Google Sign-In and Email & Password form
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                            )
+                            Text(
+                                text = "atau masuk / daftar dengan email",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+
+                        // Email & Password Card Section (independent of SHA-1)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                                .border(
+                                    width = 1.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                .padding(14.dp)
+                                .testTag("email_password_auth_card")
+                        ) {
+                            NeuInputField(
+                                label = "Email",
+                                value = emailInput,
+                                onValueChange = { emailInput = it },
+                                placeholder = "nama@email.com",
+                                leadingIcon = Icons.Default.Email,
+                                enabled = !isLoading,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Email
+                                ),
+                                modifier = Modifier.testTag("email_auth_input")
+                            )
+
+                            Spacer(Modifier.height(10.dp))
+
+                            NeuInputField(
+                                label = "Password",
+                                value = passwordInput,
+                                onValueChange = { passwordInput = it },
+                                placeholder = "Minimal 6 karakter",
+                                leadingIcon = Icons.Default.Lock,
+                                enabled = !isLoading,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password
+                                ),
+                                visualTransformation = if (isPasswordVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingContent = {
+                                    IconButton(
+                                        onClick = { isPasswordVisible = !isPasswordVisible },
+                                        enabled = !isLoading,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("toggle_password_visibility_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPasswordVisible) {
+                                                Icons.Default.VisibilityOff
+                                            } else {
+                                                Icons.Default.Visibility
+                                            },
+                                            contentDescription = if (isPasswordVisible) {
+                                                "Sembunyikan password"
+                                            } else {
+                                                "Tampilkan password"
+                                            },
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.testTag("password_auth_input")
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(
+                                    onClick = { handleForgotPasswordClick() },
+                                    enabled = !isLoading,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .testTag("forgot_password_button")
+                                ) {
+                                    Text(
+                                        text = "Lupa Password?",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+
+                            // Action Button 1: Masuk dengan Email
+                            Button(
+                                onClick = { handleEmailSignInClick() },
+                                enabled = !isLoading,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("email_sign_in_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Login,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Masuk dengan Email",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
+                            // Action Button 2: Daftar Akun Baru
+                            OutlinedButton(
+                                onClick = { handleEmailRegisterClick() },
+                                enabled = !isLoading,
+                                shape = RoundedCornerShape(14.dp),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = 1.2.dp,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("email_register_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PersonAdd,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Daftar Akun Baru",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                             }
                         }
 
@@ -753,12 +1059,12 @@ fun CompleteActivationScreen(
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Akun Google Dipilih",
+                                        text = "Akun Masuk",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        text = email.ifBlank { "Akun Google Terhubung" },
+                                        text = email.ifBlank { "Akun Terhubung" },
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -1159,7 +1465,9 @@ private fun NeuInputField(
     modifier: Modifier = Modifier,
     isMonospace: Boolean = false,
     enabled: Boolean = true,
-    keyboardOptions: KeyboardOptions = KeyboardOptions.Default
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    trailingContent: (@Composable () -> Unit)? = null
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
@@ -1174,7 +1482,7 @@ private fun NeuInputField(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 52.dp)
                 .neuInset(cornerRadius = 14.dp, shadowOffset = 3.dp, blurRadius = 6.dp)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.CenterStart
         ) {
             Row(
@@ -1204,6 +1512,7 @@ private fun NeuInputField(
                         enabled = enabled,
                         singleLine = true,
                         keyboardOptions = keyboardOptions,
+                        visualTransformation = visualTransformation,
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         textStyle = TextStyle(
                             color = MaterialTheme.colorScheme.onSurface,
@@ -1214,6 +1523,10 @@ private fun NeuInputField(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+                if (trailingContent != null) {
+                    Spacer(Modifier.width(6.dp))
+                    trailingContent()
                 }
             }
         }

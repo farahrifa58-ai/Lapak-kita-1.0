@@ -116,7 +116,7 @@ class VendorSyncRepository(
 
     private fun requireMatchingUserId(expectedUid: String? = null): String {
         val activeUid = auth.currentUser?.uid
-            ?: throw IllegalStateException("Admin harus masuk dengan akun Google terlebih dahulu.")
+            ?: throw IllegalStateException("Admin harus masuk ke akun terlebih dahulu.")
         if (!expectedUid.isNullOrBlank() && activeUid != expectedUid) {
             throw IllegalStateException("Sesi akun telah berubah. Sinkronisasi Web Penyetor dibatalkan demi keamanan data.")
         }
@@ -291,7 +291,7 @@ class VendorSyncRepository(
                 FirebaseFirestoreException.Code.UNAVAILABLE ->
                     "Server Web Portal tidak terjangkau / perangkat sedang offline."
                 FirebaseFirestoreException.Code.UNAUTHENTICATED ->
-                    "Sesi login Google berakhir. Silakan login ulang."
+                    "Sesi login berakhir. Silakan login ulang."
                 else ->
                     "Gagal menulis ke Firestore (${e.code.name}): ${e.message.orEmpty()}"
             }

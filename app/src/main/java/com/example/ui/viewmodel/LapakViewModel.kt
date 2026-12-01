@@ -1620,7 +1620,7 @@ class LapakViewModel(
             return
         }
         if (!isActiveAuthenticatedSession()) {
-            onComplete(false, "Sesi akun tidak aktif. Silakan login Google terlebih dahulu.")
+            onComplete(false, "Sesi akun tidak aktif. Silakan login terlebih dahulu.")
             return
         }
         if (!_isOnline.value) {

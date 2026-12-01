@@ -1,6 +1,11 @@
 package com.example.data.firebase
 
 import android.util.Log
+import com.google.firebase.Firebase
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -65,6 +70,15 @@ sealed class LoginDeviceCheckResult {
     data class OfflineFallback(val message: String) : LoginDeviceCheckResult()
 }
 
+sealed class EmailAuthResult {
+    data class Success(
+        val uid: String,
+        val email: String,
+        val displayName: String
+    ) : EmailAuthResult()
+    data class Error(val message: String) : EmailAuthResult()
+}
+
 private data class ClaimedActivationCodeMatch(
     val code: String,
     val usedByUid: String,
@@ -87,13 +101,183 @@ private data class ClaimedActivationCodeMatch(
  */
 class ActivationAuthRepository(
     private val db: FirebaseFirestore,
-    private val fallbackDbs: List<FirebaseFirestore> = emptyList()
+    private val fallbackDbs: List<FirebaseFirestore> = emptyList(),
+    private val authProvider: () -> FirebaseAuth = { Firebase.auth }
 ) {
     private val allCandidateDbs: List<FirebaseFirestore> =
         (listOf(db) + fallbackDbs).distinctBy { System.identityHashCode(it) }
     private val activationCodesCollection = db.collection("activation_codes")
     private val usersCollection = db.collection("users")
     private val deviceRegistryCollection = db.collection("device_registry")
+
+    private fun isValidEmailFormat(email: String): Boolean {
+        return email.length in 5..160 && EMAIL_REGEX.matches(email)
+    }
+
+    /**
+     * Signs in an existing owner/buyer using Firebase Email & Password authentication
+     * (does not depend on Android APK SHA-1 fingerprint).
+     */
+    suspend fun signInWithEmailAndPassword(
+        rawEmail: String,
+        rawPassword: String
+    ): EmailAuthResult {
+        val email = rawEmail.trim()
+        val password = rawPassword
+
+        if (email.isBlank() || !isValidEmailFormat(email)) {
+            return EmailAuthResult.Error("Masukkan alamat email yang valid (contoh: nama@email.com).")
+        }
+        if (password.isEmpty()) {
+            return EmailAuthResult.Error("Silakan masukkan password akun Anda.")
+        }
+
+        return try {
+            val firebaseAuth = authProvider()
+            val result = firebaseAuth.signInWithEmailAndPassword(email, password).await()
+            val user = result.user ?: firebaseAuth.currentUser
+                ?: return EmailAuthResult.Error(
+                    "[Firebase Auth] Login berhasil namun sesi pengguna kosong. Silakan coba lagi."
+                )
+            EmailAuthResult.Success(
+                uid = user.uid,
+                email = user.email?.trim().orEmpty().ifBlank { email },
+                displayName = user.displayName?.trim().orEmpty()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseNetworkException) {
+            Log.e(TAG, "Email sign-in network error", e)
+            EmailAuthResult.Error(
+                "[Koneksi Bermasalah] Tidak dapat terhubung ke server Firebase. Periksa koneksi internet Anda lalu coba lagi."
+            )
+        } catch (e: FirebaseAuthException) {
+            Log.e(TAG, "Email sign-in failed (${e.errorCode}): ${e.message}", e)
+            val msg = when (e.errorCode) {
+                "ERROR_INVALID_CREDENTIAL",
+                "ERROR_WRONG_PASSWORD",
+                "ERROR_USER_NOT_FOUND" ->
+                    "Email atau password salah, atau akun belum terdaftar. Periksa kembali data Anda atau tekan 'Daftar Akun Baru'."
+                "ERROR_INVALID_EMAIL" ->
+                    "Format alamat email tidak valid."
+                "ERROR_USER_DISABLED" ->
+                    "Akun ini sedang dinonaktifkan. Hubungi admin Lapak Kita."
+                "ERROR_TOO_MANY_REQUESTS" ->
+                    "Terlalu banyak percobaan login gagal. Tunggu beberapa menit lalu coba lagi."
+                "ERROR_OPERATION_NOT_ALLOWED" ->
+                    "[Firebase Auth — ERROR_OPERATION_NOT_ALLOWED] Metode masuk Email/Password belum diaktifkan di Firebase Console > Authentication > Sign-in method."
+                else ->
+                    "[Firebase Auth — ${e.errorCode}] ${e.localizedMessage ?: "Gagal masuk dengan email & password."}"
+            }
+            EmailAuthResult.Error(msg)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected email sign-in error", e)
+            EmailAuthResult.Error(
+                "[Login Email — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal masuk dengan email."}"
+            )
+        }
+    }
+
+    /**
+     * Registers a brand-new buyer account using Firebase Email & Password authentication.
+     * Upon success, the caller routes through the exact same license check (`verifySingleDeviceOnLogin`)
+     * and activation flow (`CompleteActivationScreen`) as Google Sign-In.
+     */
+    suspend fun createUserWithEmailAndPassword(
+        rawEmail: String,
+        rawPassword: String
+    ): EmailAuthResult {
+        val email = rawEmail.trim()
+        val password = rawPassword
+
+        if (email.isBlank() || !isValidEmailFormat(email)) {
+            return EmailAuthResult.Error("Masukkan alamat email yang valid untuk mendaftar akun baru.")
+        }
+        if (password.length < 6) {
+            return EmailAuthResult.Error("Password minimal harus terdiri dari 6 karakter.")
+        }
+
+        return try {
+            val firebaseAuth = authProvider()
+            val result = firebaseAuth.createUserWithEmailAndPassword(email, password).await()
+            val user = result.user ?: firebaseAuth.currentUser
+                ?: return EmailAuthResult.Error(
+                    "[Firebase Auth] Pendaftaran selesai namun sesi pengguna tidak tersedia. Silakan coba masuk."
+                )
+            EmailAuthResult.Success(
+                uid = user.uid,
+                email = user.email?.trim().orEmpty().ifBlank { email },
+                displayName = user.displayName?.trim().orEmpty()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseNetworkException) {
+            Log.e(TAG, "Email registration network error", e)
+            EmailAuthResult.Error(
+                "[Koneksi Bermasalah] Tidak dapat terhubung ke server Firebase. Periksa koneksi internet Anda lalu coba lagi."
+            )
+        } catch (e: FirebaseAuthException) {
+            Log.e(TAG, "Email registration failed (${e.errorCode}): ${e.message}", e)
+            val msg = when (e.errorCode) {
+                "ERROR_EMAIL_ALREADY_IN_USE" ->
+                    "Email $email sudah terdaftar. Silakan tekan 'Masuk dengan Email' atau gunakan 'Lupa Password?'."
+                "ERROR_WEAK_PASSWORD" ->
+                    "Password terlalu lemah. Gunakan minimal 6 karakter kombinasi huruf/angka."
+                "ERROR_INVALID_EMAIL" ->
+                    "Format alamat email tidak valid."
+                "ERROR_OPERATION_NOT_ALLOWED" ->
+                    "[Firebase Auth — ERROR_OPERATION_NOT_ALLOWED] Pendaftaran Email/Password belum diaktifkan di Firebase Console > Authentication > Sign-in method."
+                else ->
+                    "[Firebase Auth — ${e.errorCode}] ${e.localizedMessage ?: "Gagal mendaftarkan akun baru."}"
+            }
+            EmailAuthResult.Error(msg)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected email registration error", e)
+            EmailAuthResult.Error(
+                "[Daftar Email — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal mendaftarkan akun baru."}"
+            )
+        }
+    }
+
+    /**
+     * Sends a Firebase password reset link to the specified email address.
+     */
+    suspend fun sendPasswordResetEmail(rawEmail: String): Result<String> {
+        val email = rawEmail.trim()
+        if (email.isBlank() || !isValidEmailFormat(email)) {
+            return Result.failure(
+                IllegalArgumentException("Isi alamat email akun Anda di kolom Email terlebih dahulu untuk reset password.")
+            )
+        }
+
+        return try {
+            authProvider().sendPasswordResetEmail(email).await()
+            Result.success(
+                "Link reset password telah dikirim ke $email. Silakan periksa kotak masuk atau folder Spam Anda."
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseNetworkException) {
+            Log.e(TAG, "Password reset network error", e)
+            Result.failure(
+                IllegalStateException("Tidak dapat terhubung ke server. Periksa koneksi internet Anda lalu coba lagi.")
+            )
+        } catch (e: FirebaseAuthException) {
+            Log.e(TAG, "Password reset failed (${e.errorCode}): ${e.message}", e)
+            val msg = when (e.errorCode) {
+                "ERROR_INVALID_EMAIL" -> "Format alamat email tidak valid."
+                "ERROR_USER_NOT_FOUND" -> "Email $email belum terdaftar di Lapak Kita."
+                "ERROR_TOO_MANY_REQUESTS" -> "Terlalu banyak permintaan reset password. Tunggu beberapa saat lalu coba lagi."
+                else -> "[Firebase Auth — ${e.errorCode}] ${e.localizedMessage ?: "Gagal mengirim email reset password."}"
+            }
+            Result.failure(IllegalStateException(msg))
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected password reset error", e)
+            Result.failure(
+                IllegalStateException(e.localizedMessage ?: "Gagal mengirim email reset password.")
+            )
+        }
+    }
 
     private data class ActivationCodeLookupResult(
         val sourceDb: FirebaseFirestore,
@@ -1215,6 +1399,7 @@ class ActivationAuthRepository(
 
     companion object {
         private const val TAG = "ActivationAuthRepo"
+        private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
         const val LEGACY_LICENSE_DATABASE_ID = "ai-studio-android-lapakkit-7600eb97-cc5e-45ea-a204-647022c41df2"
         const val MAX_REGISTERED_DEVICES = 2
         const val MAX_DEVICES_LOCK_MESSAGE =
