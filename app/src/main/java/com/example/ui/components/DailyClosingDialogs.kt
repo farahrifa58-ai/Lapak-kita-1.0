@@ -35,9 +35,10 @@ fun ManualDailyClosingDialog(
     defaultLeftoverMode: String,
     isProcessing: Boolean,
     onConfirm: (leftoverMode: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    targetDateWib: String = com.example.data.model.OperationalCycleHelper.getOperationalCycleDate(17)
 ) {
-    val todayLabel = remember { DailyClosingHelper.formatDisplayDate(DailyClosingHelper.todayDateString()) }
+    val todayLabel = remember(targetDateWib) { DailyClosingHelper.formatDisplayDate(targetDateWib) }
     var selectedMode by remember(defaultLeftoverMode) { mutableStateOf(defaultLeftoverMode) }
 
     AlertDialog(

@@ -45,7 +45,10 @@ data class WebEditedProductPayload(
 
 data class WebStockAdditionPayload(
     val localProductId: Long,
-    val addedQty: Int
+    val addedQty: Int,
+    val deliveryId: String = "",
+    val productName: String = "",
+    val unit: String = ""
 )
 
 data class VendorSubmissionRemote(
@@ -339,7 +342,7 @@ class VendorSyncRepository(
         val path = "lapak_vendor_submissions"
         return submissionsCollection
             .whereEqualTo("ownerUid", ownerUid)
-            .snapshots(MetadataChanges.INCLUDE)
+            .snapshots()
             .map { snapshot ->
                 snapshot.documents.mapNotNull { doc ->
                     val status = doc.getString("status") ?: return@mapNotNull null
@@ -425,7 +428,17 @@ class VendorSyncRepository(
             val localId = (map["localProductId"] as? Number)?.toLong() ?: return@mapNotNull null
             val addedQty = (map["addedQty"] as? Number)?.toInt() ?: 0
             if (addedQty <= 0) return@mapNotNull null
-            WebStockAdditionPayload(localId, addedQty)
+            val deliveryId = (map["deliveryId"] as? String)?.trim().orEmpty()
+                .ifBlank { "log_${doc.id}_${localId}" }
+            val productName = (map["productName"] as? String)?.trim().orEmpty()
+            val unit = (map["unit"] as? String)?.trim().orEmpty().ifEmpty { "pcs" }
+            WebStockAdditionPayload(
+                localProductId = localId,
+                addedQty = addedQty,
+                deliveryId = deliveryId,
+                productName = productName,
+                unit = unit
+            )
         }
 
         val stockAppliedAtomically = doc.getBoolean("stockAppliedAtomically") ?: false
@@ -521,26 +534,45 @@ class VendorSyncRepository(
                         docRef.set(buildOwnerProductCreatePayload(uid, seller, detail, initStock)).await()
                         resolvedCloudStocks[productId] = initStock
                     } else {
-                        // STRICTLY metadata-only update — NEVER touch `stock` field!
-                        val existingStock = (existing.getLong("stock") ?: 0L).toInt().coerceAtLeast(0)
+                        // STRICTLY metadata-only update — NEVER touch `stock` field, and skip no-op writes!
+                        val existingStock = (existing.get("stock") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
                         resolvedCloudStocks[productId] = existingStock
-                        docRef.update(
-                            mapOf(
-                                "localSellerId" to seller.id.coerceAtLeast(0L),
-                                "localProductId" to p.id.coerceAtLeast(0L),
-                                "supplierName" to seller.name.trim().ifEmpty { "Penyetor" }.take(100),
-                                "name" to p.name.trim().ifEmpty { "Produk" }.take(100),
-                                "category" to p.category.trim().ifEmpty { "Makanan" }.take(50),
-                                "unit" to p.unit.trim().ifEmpty { "pcs" }.take(20),
-                                "sellingPrice" to safePrice,
-                                "basePrice" to safeShare,
-                                "sellerShare" to safeShare,
-                                "commission" to safeCommission,
-                                "adminProfitPerUnit" to safeCommission,
-                                "isActive" to p.isActive,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
+                        val targetSupplierName = seller.name.trim().ifEmpty { "Penyetor" }.take(100)
+                        val targetName = p.name.trim().ifEmpty { "Produk" }.take(100)
+                        val targetCategory = p.category.trim().ifEmpty { "Makanan" }.take(50)
+                        val targetUnit = p.unit.trim().ifEmpty { "pcs" }.take(20)
+                        val metadataChanged =
+                            (existing.get("localSellerId") as? Number)?.toLong() != seller.id.coerceAtLeast(0L) ||
+                            (existing.get("localProductId") as? Number)?.toLong() != p.id.coerceAtLeast(0L) ||
+                            existing.getString("supplierName") != targetSupplierName ||
+                            existing.getString("name") != targetName ||
+                            existing.getString("category") != targetCategory ||
+                            existing.getString("unit") != targetUnit ||
+                            kotlin.math.abs(((existing.get("sellingPrice") as? Number)?.toDouble() ?: -1.0) - safePrice) > 0.001 ||
+                            kotlin.math.abs(((existing.get("basePrice") as? Number)?.toDouble() ?: -1.0) - safeShare) > 0.001 ||
+                            kotlin.math.abs(((existing.get("sellerShare") as? Number)?.toDouble() ?: -1.0) - safeShare) > 0.001 ||
+                            kotlin.math.abs(((existing.get("commission") as? Number)?.toDouble() ?: -1.0) - safeCommission) > 0.001 ||
+                            kotlin.math.abs(((existing.get("adminProfitPerUnit") as? Number)?.toDouble() ?: -1.0) - safeCommission) > 0.001 ||
+                            (existing.getBoolean("isActive") ?: true) != p.isActive
+                        if (metadataChanged) {
+                            docRef.update(
+                                mapOf(
+                                    "localSellerId" to seller.id.coerceAtLeast(0L),
+                                    "localProductId" to p.id.coerceAtLeast(0L),
+                                    "supplierName" to targetSupplierName,
+                                    "name" to targetName,
+                                    "category" to targetCategory,
+                                    "unit" to targetUnit,
+                                    "sellingPrice" to safePrice,
+                                    "basePrice" to safeShare,
+                                    "sellerShare" to safeShare,
+                                    "commission" to safeCommission,
+                                    "adminProfitPerUnit" to safeCommission,
+                                    "isActive" to p.isActive,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        }
                     }
                 }
             }
@@ -738,6 +770,37 @@ class VendorSyncRepository(
             val logs = snap.documents.mapNotNull { parseSupplierLog(it) }
                 .sortedBy { it.timestampMillis }
             Result.success(logs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            try {
+                handleFirestoreError(e, OperationType.LIST, path)
+            } catch (wrapped: IllegalStateException) {
+                Result.failure(wrapped)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchPendingSubmissionsDirect(expectedUid: String? = null): Result<List<VendorSubmissionRemote>> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "lapak_vendor_submissions"
+        return try {
+            val snap = submissionsCollection
+                .whereEqualTo("ownerUid", uid)
+                .get()
+                .await()
+            val pending = snap.documents.mapNotNull { doc ->
+                val status = doc.getString("status") ?: return@mapNotNull null
+                if (status != "PENDING") return@mapNotNull null
+                parseSubmission(doc)
+            }.sortedBy { it.createdAtMillis }
+            Result.success(pending)
         } catch (e: CancellationException) {
             throw e
         } catch (e: FirebaseFirestoreException) {

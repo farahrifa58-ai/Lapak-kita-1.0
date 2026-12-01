@@ -398,6 +398,67 @@ object OperationalCycleHelper {
         return sdf.format(cal.time)
     }
 
+    fun operationalCycleBoundsWib(
+        cycleDateStr: String,
+        resetHour: Int = 17
+    ): Pair<Long, Long> {
+        val safeHour = resetHour.coerceIn(0, 23)
+        if (safeHour == 0) {
+            return DailyClosingHelper.dayBoundsWib(cycleDateStr)
+        }
+        val parser = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = wibTimeZone
+        }
+        val parsedDate = runCatching { parser.parse(cycleDateStr) }.getOrNull() ?: java.util.Date()
+        val startCal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            time = parsedDate
+            add(java.util.Calendar.DAY_OF_MONTH, -1)
+            set(java.util.Calendar.HOUR_OF_DAY, safeHour)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val endCal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            time = parsedDate
+            set(java.util.Calendar.HOUR_OF_DAY, safeHour - 1)
+            set(java.util.Calendar.MINUTE, 59)
+            set(java.util.Calendar.SECOND, 59)
+            set(java.util.Calendar.MILLISECOND, 999)
+        }
+        return startCal.timeInMillis to endCal.timeInMillis
+    }
+
+    fun isOperationalCutoffClosing(
+        autoClosingHour: Int,
+        autoClosingMinute: Int,
+        autoResetHour: Int = 17
+    ): Boolean {
+        val safeReset = autoResetHour.coerceIn(0, 23)
+        if (safeReset <= 0) return false
+        val safeCloseMin = autoClosingHour.coerceIn(0, 23) * 60 + autoClosingMinute.coerceIn(0, 59)
+        return safeCloseMin <= safeReset * 60
+    }
+
+    fun hasPassedOperationalClosingTime(
+        cycleDateStr: String,
+        closingHour: Int,
+        closingMinute: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        val parser = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = wibTimeZone
+        }
+        val parsed = runCatching { parser.parse(cycleDateStr) }.getOrNull() ?: return false
+        val closeCal = java.util.Calendar.getInstance(wibTimeZone).apply {
+            time = parsed
+            set(java.util.Calendar.HOUR_OF_DAY, closingHour.coerceIn(0, 23))
+            set(java.util.Calendar.MINUTE, closingMinute.coerceIn(0, 59))
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        return nowMillis >= closeCal.timeInMillis
+    }
+
     fun formatResetHour(hour: Int): String {
         return String.format(java.util.Locale.US, "%02d:00", hour.coerceIn(0, 23))
     }
@@ -612,6 +673,19 @@ data class DailyClosingArchive(
     val itemsBreakdownJson: String = "[]"
 )
 
+@Entity(tableName = "processed_web_deliveries")
+data class ProcessedWebDelivery(
+    @PrimaryKey val deliveryKey: String,
+    val submissionId: String = "",
+    val vendorCode: String = "",
+    val productId: Long = 0L,
+    val productName: String = "",
+    val qty: Int = 0,
+    val source: String = "Web Penyetor",
+    val deliveryTimestamp: Long = System.currentTimeMillis(),
+    val processedAtMillis: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "app_settings")
 data class AppSettings(
     @PrimaryKey val id: Int = 1,
@@ -633,10 +707,10 @@ data class AppSettings(
     val autoResetStockEnabled: Boolean = false,
     val autoResetHour: Int = 17,
     val lastStockResetCycleId: String = "",
-    // Auto Tutup Buku Harian (default ON at 22:00 WIB)
+    // Auto Tutup Buku Harian (default ON at 16:59 WIB operational cutoff: 17:00 -> 16:59 next day)
     val autoClosingEnabled: Boolean = true,
-    val autoClosingHour: Int = 22,
-    val autoClosingMinute: Int = 0,
+    val autoClosingHour: Int = 16,
+    val autoClosingMinute: Int = 59,
     val autoClosingLeftoverMode: String = AutoClosingLeftoverMode.RESET_ZERO,
     val lastClosedDate: String = "",
     // Kustomisasi Pengguna (Tampilan HP Kasir / Karyawan)

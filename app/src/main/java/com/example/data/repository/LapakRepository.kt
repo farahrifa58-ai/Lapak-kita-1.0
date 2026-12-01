@@ -174,8 +174,8 @@ class LapakRepository(private val dao: LapakDao) {
                     autoResetHour = 17,
                     lastStockResetCycleId = OperationalCycleHelper.getOperationalCycleDate(17),
                     autoClosingEnabled = true,
-                    autoClosingHour = 22,
-                    autoClosingMinute = 0,
+                    autoClosingHour = 16,
+                    autoClosingMinute = 59,
                     autoClosingLeftoverMode = AutoClosingLeftoverMode.RESET_ZERO,
                     lastClosedDate = "",
                     cashierShowOmzet = false,
@@ -287,7 +287,12 @@ class LapakRepository(private val dao: LapakDao) {
         isAutoReset: Boolean,
         nowMillis: Long = System.currentTimeMillis()
     ): StockResetResult {
-        val activeLots = dao.getAllStockLotsDirect().filter { it.currentQty > 0 }
+        val safeResetHour = settings.autoResetHour.coerceIn(0, 23)
+        val activeLots = dao.getAllStockLotsDirect().filter { lot ->
+            if (lot.currentQty <= 0) return@filter false
+            if (!isAutoReset) return@filter true
+            OperationalCycleHelper.getOperationalCycleDate(safeResetHour, lot.depositDate) < cycleId
+        }
         val lotsByProduct = activeLots.groupBy { it.productId }
         val resetHourLabel = OperationalCycleHelper.formatResetHour(settings.autoResetHour)
 
@@ -339,172 +344,371 @@ class LapakRepository(private val dao: LapakDao) {
     }
 
     suspend fun applyWebVendorSubmission(
-        submission: com.example.data.firebase.VendorSubmissionRemote
+        submission: com.example.data.firebase.VendorSubmissionRemote,
+        liveStockByCloudId: Map<String, Int> = emptyMap()
     ): Result<String> = withContext(Dispatchers.IO) {
-        val seller = dao.getSellerByVendorCode(submission.vendorCode)
-            ?: return@withContext Result.failure(Exception("Penyetor ${submission.vendorCode} tidak ditemukan"))
-        val settings = dao.getAppSettings() ?: AppSettings()
-        val (feeType, feeValue) = AdminFeeCalculator.resolveEffectiveFee(seller, settings)
+        cloudMergeMutex.lock()
+        try {
+            val seller = dao.getSellerByVendorCode(submission.vendorCode)
+                ?: return@withContext Result.failure(Exception("Penyetor ${submission.vendorCode} tidak ditemukan"))
+            val settings = dao.getAppSettings() ?: AppSettings()
+            val (feeType, feeValue) = AdminFeeCalculator.resolveEffectiveFee(seller, settings)
 
-        var addedProductsCount = 0
-        var editedProductsCount = 0
-        var totalAddedStock = 0
+            val wibTz = java.util.TimeZone.getTimeZone("Asia/Jakarta")
+            val dateTimeFmt = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale("id", "ID")).apply {
+                timeZone = wibTz
+            }
+            val eventMillis = submission.createdAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val dateTimeWib = dateTimeFmt.format(java.util.Date(eventMillis))
+            val cycleDateStr = OperationalCycleHelper.getOperationalCycleDate(settings.autoResetHour, eventMillis)
 
-        // 1. Add new products from Web Penyetor (with strict anti-duplication check)
-        val existingByNormName = dao.getProductsBySellerDirect(seller.id)
-            .associateBy { it.name.trim().lowercase() }
-            .toMutableMap()
-        val seenClientIds = mutableSetOf<String>()
-        val seenBatchNames = mutableSetOf<String>()
+            var addedProductsCount = 0
+            var editedProductsCount = 0
+            var totalAddedStock = 0
 
-        for (np in submission.newProducts) {
-            val cleanName = np.name.trim()
-            if (cleanName.isEmpty()) continue
-            val normName = cleanName.lowercase()
-            if (np.clientItemId.isNotBlank() && !seenClientIds.add(np.clientItemId)) continue
-            if (!seenBatchNames.add(normName)) continue
+            // 1. Add new products from Web Penyetor (with strict deliveryId & anti-duplication check)
+            val existingByNormName = dao.getProductsBySellerDirect(seller.id)
+                .associateBy { it.name.trim().lowercase() }
+                .toMutableMap()
+            val seenClientIds = mutableSetOf<String>()
+            val seenBatchNames = mutableSetOf<String>()
 
-            val calc = AdminFeeCalculator.calculate(np.sellingPrice, feeType, feeValue)
-            val alreadyExists = existingByNormName[normName]
-            val targetProdId = if (alreadyExists != null) {
-                // Prevent duplicate product creation on slow-network retries: update existing product instead
-                val updated = alreadyExists.copy(
-                    category = np.category,
-                    unit = np.unit,
-                    sellingPrice = calc.sellingPrice,
-                    sellerShare = calc.sellerShare,
-                    adminProfitPerUnit = calc.adminFee,
-                    isActive = true
+            for (np in submission.newProducts) {
+                val cleanName = np.name.trim()
+                if (cleanName.isEmpty()) continue
+                val normName = cleanName.lowercase()
+                if (np.clientItemId.isNotBlank() && !seenClientIds.add(np.clientItemId)) continue
+                if (!seenBatchNames.add(normName)) continue
+
+                val deliveryKey = np.clientItemId.trim().ifBlank { "new_${submission.submissionId}_${normName}" }
+                if (dao.getProcessedWebDelivery(deliveryKey) != null) continue
+
+                val calc = AdminFeeCalculator.calculate(np.sellingPrice, feeType, feeValue)
+                val alreadyExists = existingByNormName[normName]
+                val targetProdId = if (alreadyExists != null) {
+                    val updated = alreadyExists.copy(
+                        category = np.category,
+                        unit = np.unit,
+                        sellingPrice = calc.sellingPrice,
+                        sellerShare = calc.sellerShare,
+                        adminProfitPerUnit = calc.adminFee,
+                        isActive = true
+                    )
+                    dao.updateProduct(updated)
+                    existingByNormName[normName] = updated
+                    editedProductsCount++
+                    updated.id
+                } else {
+                    val created = Product(
+                        sellerId = seller.id,
+                        name = cleanName,
+                        category = np.category,
+                        unit = np.unit,
+                        sellingPrice = calc.sellingPrice,
+                        sellerShare = calc.sellerShare,
+                        adminProfitPerUnit = calc.adminFee
+                    )
+                    val insertedId = dao.insertProduct(created)
+                    existingByNormName[normName] = created.copy(id = insertedId)
+                    addedProductsCount++
+                    insertedId
+                }
+
+                if (np.initialStock > 0) {
+                    val noteSuffix = if (submission.note.isNotBlank()) " • Catatan: ${submission.note}" else ""
+                    val lotNote = "Sumber: Web Penyetor • $dateTimeWib WIB • ID: $deliveryKey$noteSuffix"
+                    val lotId = dao.insertStockLot(
+                        StockLot(
+                            productId = targetProdId,
+                            sellerId = seller.id,
+                            initialQty = np.initialStock,
+                            currentQty = np.initialStock,
+                            unit = np.unit,
+                            sellingPrice = calc.sellingPrice,
+                            sellerShare = calc.sellerShare,
+                            notes = lotNote,
+                            depositDate = eventMillis
+                        )
+                    )
+                    val currentTotalStock = dao.getProductTotalStock(targetProdId)
+                    dao.insertMovement(
+                        StockMovement(
+                            productId = targetProdId,
+                            sellerId = seller.id,
+                            stockLotId = lotId,
+                            type = StockMovementType.SETORAN_TAMBAHAN,
+                            quantityChange = np.initialStock,
+                            finalStock = currentTotalStock,
+                            reasonOrNote = "Sumber: Web Penyetor • $dateTimeWib WIB • $cleanName (+${np.initialStock} ${np.unit}) • ID: $deliveryKey$noteSuffix",
+                            timestamp = eventMillis
+                        )
+                    )
+                    totalAddedStock += np.initialStock
+                }
+                dao.insertProcessedWebDelivery(
+                    ProcessedWebDelivery(
+                        deliveryKey = deliveryKey,
+                        submissionId = submission.submissionId,
+                        vendorCode = seller.vendorCode.trim().uppercase(),
+                        productId = targetProdId,
+                        productName = cleanName,
+                        qty = np.initialStock,
+                        source = "Web Penyetor",
+                        deliveryTimestamp = eventMillis,
+                        processedAtMillis = System.currentTimeMillis()
+                    )
                 )
-                dao.updateProduct(updated)
-                existingByNormName[normName] = updated
+            }
+
+            // 2. Edit existing products belonging strictly to this seller
+            val existingSellerProducts = dao.getProductsBySellerDirect(seller.id).associateBy { it.id }
+            for (ep in submission.editedProducts) {
+                val editKey = "edit_${submission.submissionId}_${ep.localProductId}"
+                if (dao.getProcessedWebDelivery(editKey) != null) continue
+                val existing = existingSellerProducts[ep.localProductId] ?: continue
+                val existingPrice = existing.sellingPrice.coerceAtLeast(0.0)
+                val existingShare = existing.sellerShare.coerceIn(0.0, existingPrice)
+                val existingCommission = (existingPrice - existingShare).coerceAtLeast(0.0)
+                val globalCalcForOldPrice = AdminFeeCalculator.calculate(existingPrice, feeType, feeValue)
+                val hasCustomItemCommission = kotlin.math.abs(existingCommission - globalCalcForOldPrice.adminFee) > 0.01
+                val priceUnchanged = kotlin.math.abs(ep.sellingPrice - existingPrice) < 0.01
+
+                val (finalPrice, finalShare, finalCommission) = when {
+                    priceUnchanged -> Triple(existingPrice, existingShare, existingCommission)
+                    hasCustomItemCommission -> {
+                        val safeNewPrice = ep.sellingPrice.coerceAtLeast(0.0)
+                        val preservedCommission = existingCommission.coerceIn(0.0, safeNewPrice)
+                        val recalculatedShare = (safeNewPrice - preservedCommission).coerceAtLeast(0.0)
+                        Triple(safeNewPrice, recalculatedShare, preservedCommission)
+                    }
+                    else -> {
+                        val calc = AdminFeeCalculator.calculate(ep.sellingPrice, feeType, feeValue)
+                        Triple(calc.sellingPrice, calc.sellerShare, calc.adminFee)
+                    }
+                }
+
+                dao.updateProduct(
+                    existing.copy(
+                        name = ep.name,
+                        category = ep.category,
+                        unit = ep.unit,
+                        sellingPrice = finalPrice,
+                        sellerShare = finalShare,
+                        adminProfitPerUnit = finalCommission
+                    )
+                )
+                dao.insertProcessedWebDelivery(
+                    ProcessedWebDelivery(
+                        deliveryKey = editKey,
+                        submissionId = submission.submissionId,
+                        vendorCode = seller.vendorCode.trim().uppercase(),
+                        productId = existing.id,
+                        productName = ep.name,
+                        qty = 0,
+                        source = "Web Penyetor",
+                        deliveryTimestamp = eventMillis,
+                        processedAtMillis = System.currentTimeMillis()
+                    )
+                )
                 editedProductsCount++
-                updated.id
-            } else {
-                val created = Product(
-                    sellerId = seller.id,
-                    name = cleanName,
-                    category = np.category,
-                    unit = np.unit,
-                    sellingPrice = calc.sellingPrice,
-                    sellerShare = calc.sellerShare,
-                    adminProfitPerUnit = calc.adminFee
-                )
-                val insertedId = dao.insertProduct(created)
-                existingByNormName[normName] = created.copy(id = insertedId)
-                addedProductsCount++
-                insertedId
             }
 
-            if (np.initialStock > 0) {
-                val noteText = buildString {
-                    append("Kiriman via Web Penyetor")
-                    if (submission.note.isNotBlank()) append(" (${submission.note})")
-                }
-                depositStock(
-                    sellerId = seller.id,
-                    productId = targetProdId,
-                    quantity = np.initialStock,
-                    unit = np.unit,
-                    sellingPrice = calc.sellingPrice,
-                    sellerShare = calc.sellerShare,
-                    notes = noteText
-                )
-                totalAddedStock += np.initialStock
-            }
-        }
+            // 3. Apply daily stock additions with unique deliveryId deduplication & direct Room persistence
+            val refreshedSellerProducts = dao.getProductsBySellerDirect(seller.id)
+            val prodById = refreshedSellerProducts.associateBy { it.id }
+            val prodByNormName = refreshedSellerProducts.associateBy { it.name.trim().lowercase() }
 
-        // 2. Edit existing products belonging strictly to this seller
-        // Preserve Admin's custom per-item pricing/commission whenever price is unchanged or has a custom commission.
-        val existingSellerProducts = dao.getProductsBySellerDirect(seller.id).associateBy { it.id }
-        for (ep in submission.editedProducts) {
-            val existing = existingSellerProducts[ep.localProductId] ?: continue
-            val existingPrice = existing.sellingPrice.coerceAtLeast(0.0)
-            val existingShare = existing.sellerShare.coerceIn(0.0, existingPrice)
-            val existingCommission = (existingPrice - existingShare).coerceAtLeast(0.0)
-            val globalCalcForOldPrice = AdminFeeCalculator.calculate(existingPrice, feeType, feeValue)
-            val hasCustomItemCommission = kotlin.math.abs(existingCommission - globalCalcForOldPrice.adminFee) > 0.01
-            val priceUnchanged = kotlin.math.abs(ep.sellingPrice - existingPrice) < 0.01
+            for (sa in submission.stockAdditions) {
+                val prod = prodById[sa.localProductId]
+                    ?: sa.productName.trim().takeIf { it.isNotEmpty() }?.let { prodByNormName[it.lowercase()] }
+                    ?: continue
+                if (sa.addedQty <= 0) continue
 
-            val (finalPrice, finalShare, finalCommission) = when {
-                priceUnchanged -> Triple(existingPrice, existingShare, existingCommission)
-                hasCustomItemCommission -> {
-                    val safeNewPrice = ep.sellingPrice.coerceAtLeast(0.0)
-                    val preservedCommission = existingCommission.coerceIn(0.0, safeNewPrice)
-                    val recalculatedShare = (safeNewPrice - preservedCommission).coerceAtLeast(0.0)
-                    Triple(safeNewPrice, recalculatedShare, preservedCommission)
-                }
-                else -> {
-                    val calc = AdminFeeCalculator.calculate(ep.sellingPrice, feeType, feeValue)
-                    Triple(calc.sellingPrice, calc.sellerShare, calc.adminFee)
-                }
-            }
+                val deliveryKey = sa.deliveryId.trim().ifBlank { "log_${submission.submissionId}_${prod.id}" }
+                if (dao.getProcessedWebDelivery(deliveryKey) != null) continue
 
-            dao.updateProduct(
-                existing.copy(
-                    name = ep.name,
-                    category = ep.category,
-                    unit = ep.unit,
-                    sellingPrice = finalPrice,
-                    sellerShare = finalShare,
-                    adminProfitPerUnit = finalCommission
-                )
-            )
-            editedProductsCount++
-        }
-
-        // 3. Apply daily stock additions belonging strictly to this seller.
-        // If `stockAppliedAtomically == true`, Web Portal already ran WriteBatch increment(qty)
-        // on `owners/{ownerUid}/products/{productId}` + `supplier_logs`, so we do NOT double-add locally;
-        // real-time `onSnapshot` on `owners/{ownerUid}/products` reconciles the exact server stock.
-        val refreshedSellerProducts = dao.getProductsBySellerDirect(seller.id).associateBy { it.id }
-        for (sa in submission.stockAdditions) {
-            val prod = refreshedSellerProducts[sa.localProductId] ?: continue
-            if (sa.addedQty <= 0) continue
-            if (!submission.stockAppliedAtomically) {
-                val noteText = buildString {
-                    append("Kiriman via Web Penyetor")
-                    if (submission.note.isNotBlank()) append(" (${submission.note})")
-                }
-                depositStock(
-                    sellerId = seller.id,
-                    productId = prod.id,
-                    quantity = sa.addedQty,
-                    unit = prod.unit,
-                    sellingPrice = prod.sellingPrice,
-                    sellerShare = prod.sellerShare,
-                    notes = noteText
-                )
-            } else {
+                val cloudId = com.example.data.firebase.VendorSyncRepository.buildCloudProductId(seller.vendorCode, prod.id)
+                val authoritativeCloudStock = liveStockByCloudId[cloudId]
                 val currentTotalStock = dao.getProductTotalStock(prod.id)
-                val noteText = buildString {
-                    append("Kiriman atomik via Web Penyetor (+${sa.addedQty} ${prod.unit})")
-                    if (submission.note.isNotBlank()) append(" (${submission.note})")
+                val noteSuffix = if (submission.note.isNotBlank()) " • Catatan: ${submission.note}" else ""
+
+                // Persist StockLot to Room unless authoritative cloud stream already reconciled this increment
+                val shouldInsertRoomLot = !submission.stockAppliedAtomically ||
+                    authoritativeCloudStock == null ||
+                    (currentTotalStock + sa.addedQty <= authoritativeCloudStock)
+
+                var insertedLotId: Long? = null
+                if (shouldInsertRoomLot) {
+                    insertedLotId = dao.insertStockLot(
+                        StockLot(
+                            productId = prod.id,
+                            sellerId = seller.id,
+                            initialQty = sa.addedQty,
+                            currentQty = sa.addedQty,
+                            unit = prod.unit,
+                            sellingPrice = prod.sellingPrice,
+                            sellerShare = prod.sellerShare,
+                            notes = "Sumber: Web Penyetor • $dateTimeWib WIB • ID: $deliveryKey$noteSuffix",
+                            depositDate = eventMillis
+                        )
+                    )
                 }
+
+                val updatedStock = dao.getProductTotalStock(prod.id)
                 dao.insertMovement(
                     StockMovement(
                         productId = prod.id,
                         sellerId = seller.id,
+                        stockLotId = insertedLotId,
                         type = StockMovementType.SETORAN_TAMBAHAN,
                         quantityChange = sa.addedQty,
-                        finalStock = currentTotalStock,
-                        reasonOrNote = noteText
+                        finalStock = updatedStock,
+                        reasonOrNote = "Sumber: Web Penyetor • $dateTimeWib WIB • ${prod.name} (+${sa.addedQty} ${prod.unit}) • ID: $deliveryKey$noteSuffix",
+                        timestamp = eventMillis
                     )
                 )
+                dao.insertProcessedWebDelivery(
+                    ProcessedWebDelivery(
+                        deliveryKey = deliveryKey,
+                        submissionId = submission.submissionId,
+                        vendorCode = seller.vendorCode.trim().uppercase(),
+                        productId = prod.id,
+                        productName = prod.name,
+                        qty = sa.addedQty,
+                        source = "Web Penyetor",
+                        deliveryTimestamp = eventMillis,
+                        processedAtMillis = System.currentTimeMillis()
+                    )
+                )
+                totalAddedStock += sa.addedQty
             }
-            totalAddedStock += sa.addedQty
-        }
 
-        val summaryParts = mutableListOf<String>()
-        if (addedProductsCount > 0) summaryParts.add("$addedProductsCount produk baru")
-        if (editedProductsCount > 0) summaryParts.add("$editedProductsCount produk diperbarui")
-        if (totalAddedStock > 0) summaryParts.add("+$totalAddedStock stok masuk")
-        val summaryMsg = if (summaryParts.isEmpty()) {
-            "Update dari ${seller.name} diterima"
-        } else {
-            "Web Penyetor (${seller.name}): ${summaryParts.joinToString(", ")}"
+            val summaryParts = mutableListOf<String>()
+            if (addedProductsCount > 0) summaryParts.add("$addedProductsCount produk baru")
+            if (editedProductsCount > 0) summaryParts.add("$editedProductsCount produk diperbarui")
+            if (totalAddedStock > 0) summaryParts.add("+$totalAddedStock stok masuk")
+            val summaryMsg = if (summaryParts.isEmpty()) {
+                "Update dari ${seller.name} diterima"
+            } else {
+                "Web Penyetor (${seller.name}): ${summaryParts.joinToString(", ")}"
+            }
+            Result.success(summaryMsg)
+        } finally {
+            cloudMergeMutex.unlock()
         }
-        Result.success(summaryMsg)
+    }
+
+    /**
+     * Pull-and-merge ingestion of immutable `supplier_logs` from Cloud into Room DB.
+     * Guarantees every Web Penyetor stock delivery in the active operational cycle is deduplicated
+     * via `processed_web_deliveries`, saved into Room (`StockLot` + `StockMovement` with source
+     * "Web Penyetor"), and visible to "Pulihkan Stok".
+     */
+    suspend fun ingestSupplierLogsIntoRoom(
+        supplierLogs: List<com.example.data.firebase.CloudSupplierLogRecord>,
+        liveStockByCloudId: Map<String, Int> = emptyMap(),
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int = withContext(Dispatchers.IO) {
+        if (supplierLogs.isEmpty()) return@withContext 0
+        cloudMergeMutex.lock()
+        try {
+            val settings = dao.getAppSettings() ?: AppSettings()
+            val archives = dao.getAllDailyClosingArchivesDirect()
+            val cycleStartMillis = computeCurrentCycleStartMillis(settings, archives, nowMillis)
+            val cutoffHour = settings.autoResetHour.coerceIn(0, 23)
+            val activeCycleDate = OperationalCycleHelper.getOperationalCycleDate(cutoffHour, nowMillis)
+            val (activeBoundsStart, _) = OperationalCycleHelper.operationalCycleBoundsWib(activeCycleDate, cutoffHour)
+            val hasClosedCurrentCycle = cycleStartMillis > activeBoundsStart
+
+            val sellers = dao.getAllSellersDirect()
+            val sellerByCode = sellers.filter { it.vendorCode.isNotBlank() }
+                .associateBy { it.vendorCode.trim().uppercase() }
+            val productsBySellerId = dao.getAllProductsDirect().groupBy { it.sellerId }
+
+            val wibTz = java.util.TimeZone.getTimeZone("Asia/Jakarta")
+            val dateTimeFmt = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale("id", "ID")).apply {
+                timeZone = wibTz
+            }
+
+            var ingestedCount = 0
+            for (log in supplierLogs.sortedBy { it.timestampMillis }) {
+                if (log.qty <= 0) continue
+                val inActiveCycle = if (hasClosedCurrentCycle) {
+                    log.timestampMillis >= cycleStartMillis
+                } else {
+                    log.timestampMillis >= cycleStartMillis ||
+                        (log.cycleDate.isNotBlank() && log.cycleDate == activeCycleDate)
+                }
+                if (!inActiveCycle) continue
+
+                val deliveryKey = log.logId.trim()
+                if (deliveryKey.isEmpty() || dao.getProcessedWebDelivery(deliveryKey) != null) continue
+
+                val seller = sellerByCode[log.vendorCode.trim().uppercase()] ?: continue
+                val sellerProds = productsBySellerId[seller.id].orEmpty()
+                val prod = (if (log.localProductId > 0L) sellerProds.firstOrNull { it.id == log.localProductId } else null)
+                    ?: sellerProds.firstOrNull { log.productName.isNotBlank() && it.name.trim().equals(log.productName.trim(), ignoreCase = true) }
+                    ?: continue
+
+                val eventMillis = log.timestampMillis.takeIf { it > 0L } ?: nowMillis
+                val dateTimeWib = dateTimeFmt.format(java.util.Date(eventMillis))
+                val cloudId = com.example.data.firebase.VendorSyncRepository.buildCloudProductId(seller.vendorCode, prod.id)
+                val authoritativeCloudStock = liveStockByCloudId[cloudId]
+                val currentTotalStock = dao.getProductTotalStock(prod.id)
+                val noteSuffix = if (log.note.isNotBlank()) " • Catatan: ${log.note}" else ""
+
+                val shouldInsertLot = authoritativeCloudStock == null ||
+                    (currentTotalStock + log.qty <= authoritativeCloudStock)
+
+                var insertedLotId: Long? = null
+                if (shouldInsertLot) {
+                    insertedLotId = dao.insertStockLot(
+                        StockLot(
+                            productId = prod.id,
+                            sellerId = seller.id,
+                            initialQty = log.qty,
+                            currentQty = log.qty,
+                            unit = prod.unit,
+                            sellingPrice = prod.sellingPrice,
+                            sellerShare = prod.sellerShare,
+                            notes = "Sumber: Web Penyetor • $dateTimeWib WIB • ID: $deliveryKey$noteSuffix",
+                            depositDate = eventMillis
+                        )
+                    )
+                }
+
+                val updatedStock = dao.getProductTotalStock(prod.id)
+                dao.insertMovement(
+                    StockMovement(
+                        productId = prod.id,
+                        sellerId = seller.id,
+                        stockLotId = insertedLotId,
+                        type = StockMovementType.SETORAN_TAMBAHAN,
+                        quantityChange = log.qty,
+                        finalStock = updatedStock,
+                        reasonOrNote = "Sumber: Web Penyetor • $dateTimeWib WIB • ${prod.name} (+${log.qty} ${prod.unit}) • ID: $deliveryKey$noteSuffix",
+                        timestamp = eventMillis
+                    )
+                )
+                dao.insertProcessedWebDelivery(
+                    ProcessedWebDelivery(
+                        deliveryKey = deliveryKey,
+                        submissionId = deliveryKey,
+                        vendorCode = seller.vendorCode.trim().uppercase(),
+                        productId = prod.id,
+                        productName = prod.name,
+                        qty = log.qty,
+                        source = "Web Penyetor",
+                        deliveryTimestamp = eventMillis,
+                        processedAtMillis = System.currentTimeMillis()
+                    )
+                )
+                ingestedCount++
+            }
+            ingestedCount
+        } finally {
+            cloudMergeMutex.unlock()
+        }
     }
 
     suspend fun updateSeller(seller: Seller) = withContext(Dispatchers.IO) {
@@ -709,12 +913,26 @@ class LapakRepository(private val dao: LapakDao) {
         archives: List<DailyClosingArchive>,
         nowMillis: Long = System.currentTimeMillis()
     ): Long {
-        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
-        val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayStr)
-        val todayOrLaterClosedAt = archives
-            .filter { it.closingDate >= todayStr }
+        val cycleHour = settings.autoResetHour.coerceIn(0, 23)
+        val useOperationalBounds = OperationalCycleHelper.isOperationalCutoffClosing(
+            settings.autoClosingHour,
+            settings.autoClosingMinute,
+            cycleHour
+        )
+        val activeCycleDate = if (useOperationalBounds) {
+            OperationalCycleHelper.getOperationalCycleDate(cycleHour, nowMillis)
+        } else {
+            DailyClosingHelper.todayDateString(nowMillis)
+        }
+        val (cycleStart, _) = if (useOperationalBounds) {
+            OperationalCycleHelper.operationalCycleBoundsWib(activeCycleDate, cycleHour)
+        } else {
+            DailyClosingHelper.dayBoundsWib(activeCycleDate)
+        }
+        val currentOrLaterClosedAt = archives
+            .filter { it.closingDate >= activeCycleDate }
             .maxOfOrNull { it.closedAtMillis } ?: 0L
-        return maxOf(todayStart, todayOrLaterClosedAt, settings.lastCycleResetAtMillis)
+        return maxOf(cycleStart, currentOrLaterClosedAt, settings.lastCycleResetAtMillis)
     }
 
     private fun matchesProduct(item: TransactionItem, product: Product): Boolean {
@@ -2334,6 +2552,7 @@ data class FinancialData(
             dao.clearTransactions()
             dao.clearStockMovements()
             dao.clearStockLots()
+            dao.clearProcessedWebDeliveries()
             dao.clearProducts()
             dao.clearSellerPayments()
             dao.clearSellerStatusHistory()
@@ -2824,9 +3043,10 @@ data class FinancialData(
             val archives = dao.getAllDailyClosingArchivesDirect()
             val nowMillis = System.currentTimeMillis()
             val cycleStartMillis = computeCurrentCycleStartMillis(settings, archives, nowMillis)
-            val todayStr = DailyClosingHelper.todayDateString(nowMillis)
-            val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayStr)
-            val hasPostMidnightReset = cycleStartMillis > todayStart
+            val cutoffHour = settings.autoResetHour.coerceIn(0, 23)
+            val activeCycleDate = OperationalCycleHelper.getOperationalCycleDate(cutoffHour, nowMillis)
+            val (activeBoundsStart, _) = OperationalCycleHelper.operationalCycleBoundsWib(activeCycleDate, cutoffHour)
+            val hasClosedCurrentCycle = cycleStartMillis > activeBoundsStart
 
             val sellers = dao.getAllSellersDirect()
             val sellerByCode = sellers
@@ -2850,11 +3070,11 @@ data class FinancialData(
             // 1. Primary source: immutable `supplier_logs`
             for (log in supplierLogs) {
                 if (!seenLogIds.add(log.logId)) continue
-                val inActiveCycle = if (hasPostMidnightReset) {
+                val inActiveCycle = if (hasClosedCurrentCycle) {
                     log.timestampMillis >= cycleStartMillis
                 } else {
                     log.timestampMillis >= cycleStartMillis ||
-                        (log.cycleDate.isNotBlank() && log.cycleDate == todayStr)
+                        (log.cycleDate.isNotBlank() && log.cycleDate == activeCycleDate)
                 }
                 if (!inActiveCycle || log.qty <= 0) continue
                 val prod = resolveLocalProduct(log.vendorCode, log.localProductId, log.productName) ?: continue
@@ -2863,7 +3083,7 @@ data class FinancialData(
 
             // 2. Backward-compatible fallback: `lapak_vendor_submissions` in active cycle
             //    - Include `newProducts` initialStock (always created via submission)
-            //    - Include legacy `stockAdditions` ONLY where `!stockAppliedAtomically` (avoid double counting!)
+            //    - Include `stockAdditions` ONLY if their deliveryId was NOT already counted from `supplier_logs`
             for (sub in vendorSubmissions) {
                 if (sub.status == "REJECTED") continue
                 if (sub.createdAtMillis < cycleStartMillis) continue
@@ -2871,15 +3091,29 @@ data class FinancialData(
                 for (np in sub.newProducts) {
                     if (np.initialStock <= 0) continue
                     val prod = resolveLocalProduct(sub.vendorCode, 0L, np.name) ?: continue
-                    suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + np.initialStock
+                    val newKey = np.clientItemId.trim().ifBlank { "new_${sub.submissionId}_${np.name.trim().lowercase()}" }
+                    if (seenLogIds.add(newKey)) {
+                        suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + np.initialStock
+                    }
                 }
-                if (!sub.stockAppliedAtomically) {
-                    for (sa in sub.stockAdditions) {
-                        if (sa.addedQty <= 0) continue
-                        val prod = resolveLocalProduct(sub.vendorCode, sa.localProductId, "") ?: continue
+                for (sa in sub.stockAdditions) {
+                    if (sa.addedQty <= 0) continue
+                    val deliveryKey = sa.deliveryId.trim().ifBlank { "log_${sub.submissionId}_${sa.localProductId}" }
+                    if (!seenLogIds.add(deliveryKey)) continue
+                    if (!sub.stockAppliedAtomically) {
+                        val prod = resolveLocalProduct(sub.vendorCode, sa.localProductId, sa.productName) ?: continue
                         suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + sa.addedQty
                     }
                 }
+            }
+
+            // 3. Offline-resilient fallback: Room `processed_web_deliveries` in active cycle not in cloud logs
+            val localWebDeliveries = dao.getProcessedWebDeliveriesSince(cycleStartMillis)
+            for (wd in localWebDeliveries) {
+                if (wd.qty <= 0) continue
+                if (!seenLogIds.add(wd.deliveryKey)) continue
+                val prod = resolveLocalProduct(wd.vendorCode, wd.productId, wd.productName) ?: continue
+                suppliedByProductId[prod.id] = (suppliedByProductId[prod.id] ?: 0) + wd.qty
             }
 
             if (suppliedByProductId.isEmpty()) {
@@ -3429,7 +3663,17 @@ data class FinancialData(
                 else -> DailyClosingTriggerType.AUTO
             }
 
-            val (dayStart, dayEnd) = DailyClosingHelper.dayBoundsWib(cleanDate)
+            val cutoffHour = settings.autoResetHour.coerceIn(0, 23)
+            val useOperationalBounds = OperationalCycleHelper.isOperationalCutoffClosing(
+                settings.autoClosingHour,
+                settings.autoClosingMinute,
+                cutoffHour
+            )
+            val (dayStart, dayEnd) = if (useOperationalBounds) {
+                OperationalCycleHelper.operationalCycleBoundsWib(cleanDate, cutoffHour)
+            } else {
+                DailyClosingHelper.dayBoundsWib(cleanDate)
+            }
 
             val sellers = dao.getAllSellersDirect()
             val sellerById = sellers.associateBy { it.id }
@@ -3450,6 +3694,7 @@ data class FinancialData(
             val matchedDayItemIds = mutableSetOf<Long>()
 
             // Build per-product Masuk / Terjual / Sisa records for known catalog products
+            // Never include or wipe evening lots belonging to a newer operational cycle (> cleanDate).
             for (product in products) {
                 val sellerName = sellerById[product.sellerId]?.name ?: "Penyetor"
                 val normProd = product.name.trim().lowercase()
@@ -3464,12 +3709,15 @@ data class FinancialData(
                 prodSales.forEach { matchedDayItemIds.add(it.id) }
 
                 val prodLots = allLots.filter { it.productId == product.id }
+                val eligibleLotsForCycle = prodLots.filter {
+                    OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.depositDate) <= cleanDate
+                }
                 val depositedTodayQty = prodLots
                     .filter { it.depositDate in dayStart..dayEnd }
                     .sumOf { it.initialQty.coerceAtLeast(0) }
                 val qtySold = prodSales.sumOf { it.quantity.coerceAtLeast(0) }
                 val qtyLeftover = if (includeActiveCurrentStock) {
-                    prodLots.sumOf { it.currentQty.coerceAtLeast(0) }
+                    eligibleLotsForCycle.sumOf { it.currentQty.coerceAtLeast(0) }
                 } else {
                     prodLots.filter { it.depositDate in dayStart..dayEnd }
                         .sumOf { it.currentQty.coerceAtLeast(0) }
@@ -3538,9 +3786,12 @@ data class FinancialData(
                 )
             }
 
-            // Apply leftover stock policy if requested
+            // Apply leftover stock policy ONLY to lots belonging to this or earlier cycles (<= cleanDate)
             if (applyStockLeftoverRule && effectiveMode == AutoClosingLeftoverMode.RESET_ZERO) {
-                val activeLots = allLots.filter { it.currentQty > 0 }
+                val activeLots = allLots.filter {
+                    it.currentQty > 0 &&
+                        OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.depositDate) <= cleanDate
+                }
                 val lotsByProduct = activeLots.groupBy { it.productId }
                 val triggerLabel = if (effectiveTrigger == DailyClosingTriggerType.AUTO) "Auto" else "Manual"
                 for ((productId, lots) in lotsByProduct) {
@@ -3582,9 +3833,13 @@ data class FinancialData(
             )
             dao.insertOrUpdateDailyClosingArchive(archive)
 
-            val todayWibNow = DailyClosingHelper.todayDateString(nowMillis)
+            val activeCycleNow = if (useOperationalBounds) {
+                OperationalCycleHelper.getOperationalCycleDate(cutoffHour, nowMillis)
+            } else {
+                DailyClosingHelper.todayDateString(nowMillis)
+            }
             val updatedLastClosed = if (cleanDate > settings.lastClosedDate) cleanDate else settings.lastClosedDate
-            val updatedCycleReset = if (cleanDate >= todayWibNow) {
+            val updatedCycleReset = if (cleanDate >= activeCycleNow) {
                 maxOf(settings.lastCycleResetAtMillis, nowMillis)
             } else {
                 settings.lastCycleResetAtMillis
@@ -3603,14 +3858,11 @@ data class FinancialData(
     }
 
     /**
-     * Checks and runs Auto Tutup Buku for:
-     * 1. Any past date (< today WIB) that has unarchived transactions or active consignment stock (catch-up if phone was off).
-     * 2. Today's date (== today WIB) ONLY IF current WIB time >= configured `autoClosingHour:autoClosingMinute`
-     *    and today has not been closed yet (manual or auto).
-     *
-     * First-install safety:
-     * - Never auto-closes today before the scheduled closing time has passed.
-     * - If today already has live sales/stock while catching up a past date, preserves today's live stock untouched.
+     * Checks and runs Auto Tutup Buku using the operational schedule (default 17:00 WIB -> 16:59 WIB next day):
+     * - Stock deposited at >= 17:00 WIB belongs to tomorrow's operational cycle and NEVER gets wiped at 00:00 WIB.
+     * - Past unarchived operational cycles (< activeCycleDate) are caught up automatically on reopen without
+     *   touching active newer-cycle stock.
+     * - Active operational cycle closes ONLY AFTER passing the configured closing timestamp on `activeCycleDate`.
      */
     suspend fun checkAndRunAutoClosing(
         nowMillis: Long = System.currentTimeMillis()
@@ -3618,54 +3870,84 @@ data class FinancialData(
         val settings = dao.getAppSettings() ?: AppSettings()
         if (!settings.autoClosingEnabled) return@withContext emptyList()
 
-        val todayWib = DailyClosingHelper.todayDateString(nowMillis)
+        val cutoffHour = settings.autoResetHour.coerceIn(0, 23)
+        val useOperationalBounds = OperationalCycleHelper.isOperationalCutoffClosing(
+            settings.autoClosingHour,
+            settings.autoClosingMinute,
+            cutoffHour
+        )
+        val activeCycleDate = if (useOperationalBounds) {
+            OperationalCycleHelper.getOperationalCycleDate(cutoffHour, nowMillis)
+        } else {
+            DailyClosingHelper.todayDateString(nowMillis)
+        }
         val existingDates = dao.getAllDailyClosingArchivesDirect().map { it.closingDate }.toSet()
 
         val validTransactions = dao.getAllTransactionsDirect().filter { !it.isCancelled }
         val activeLots = dao.getAllStockLotsDirect().filter { it.currentQty > 0 }
 
-        val txDates = validTransactions.map { DailyClosingHelper.dateStringFromMillis(it.timestamp) }.toSet()
-        val lotDates = activeLots.map { DailyClosingHelper.dateStringFromMillis(it.depositDate) }.toSet()
+        val txDates = validTransactions.map {
+            if (useOperationalBounds) {
+                OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.timestamp)
+            } else {
+                DailyClosingHelper.dateStringFromMillis(it.timestamp)
+            }
+        }.toSet()
+        val lotDates = activeLots.map {
+            OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.depositDate)
+        }.toSet()
         val allActivityDates = (txDates + lotDates).sorted()
 
         val pastEligibleDates = allActivityDates.filter { date ->
-            date < todayWib &&
+            date < activeCycleDate &&
                 date !in existingDates &&
                 (settings.lastClosedDate.isBlank() || date > settings.lastClosedDate || date in txDates)
         }
 
-        val todayHasPassedTime = DailyClosingHelper.hasPassedScheduledTimeToday(
-            scheduledHour = settings.autoClosingHour,
-            scheduledMinute = settings.autoClosingMinute,
+        val activeCycleHasPassedTime = OperationalCycleHelper.hasPassedOperationalClosingTime(
+            cycleDateStr = activeCycleDate,
+            closingHour = settings.autoClosingHour,
+            closingMinute = settings.autoClosingMinute,
             nowMillis = nowMillis
         )
-        val todayHasAnyActivity = todayWib in txDates || todayWib in lotDates || activeLots.isNotEmpty()
-        val shouldCloseToday = todayHasPassedTime &&
-            todayHasAnyActivity &&
-            todayWib !in existingDates &&
-            settings.lastClosedDate != todayWib
+        val activeEligibleLots = activeLots.filter {
+            OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.depositDate) <= activeCycleDate
+        }
+        val activeCycleHasAnyActivity = activeCycleDate in txDates ||
+            activeCycleDate in lotDates ||
+            activeEligibleLots.isNotEmpty()
+        val shouldCloseActiveCycle = activeCycleHasPassedTime &&
+            activeCycleHasAnyActivity &&
+            activeCycleDate !in existingDates &&
+            settings.lastClosedDate != activeCycleDate
 
-        val todayAlreadyActive = todayWib in txDates || todayWib in lotDates
+        val activeCycleAlreadyActive = activeCycleDate in txDates || activeCycleDate in lotDates
         val createdArchives = mutableListOf<DailyClosingArchive>()
 
         pastEligibleDates.forEachIndexed { idx, pastDate ->
-            val isLatestPastWithoutTodayActivity =
-                !shouldCloseToday && !todayAlreadyActive && idx == pastEligibleDates.lastIndex
+            val hasNewerCycleLots = activeLots.any {
+                OperationalCycleHelper.getOperationalCycleDate(cutoffHour, it.depositDate) > pastDate
+            }
+            val isLatestPastWithoutNewActivity =
+                !shouldCloseActiveCycle &&
+                    !activeCycleAlreadyActive &&
+                    !hasNewerCycleLots &&
+                    idx == pastEligibleDates.lastIndex
             val res = performDailyClosing(
                 targetDateWib = pastDate,
                 triggerType = DailyClosingTriggerType.AUTO,
                 leftoverModeOverride = settings.autoClosingLeftoverMode,
-                applyStockLeftoverRule = isLatestPastWithoutTodayActivity,
-                includeActiveCurrentStock = isLatestPastWithoutTodayActivity,
+                applyStockLeftoverRule = isLatestPastWithoutNewActivity,
+                includeActiveCurrentStock = isLatestPastWithoutNewActivity,
                 forceIfEmpty = false,
                 nowMillis = nowMillis
             )
             res.getOrNull()?.let { createdArchives.add(it) }
         }
 
-        if (shouldCloseToday) {
+        if (shouldCloseActiveCycle) {
             val res = performDailyClosing(
-                targetDateWib = todayWib,
+                targetDateWib = activeCycleDate,
                 triggerType = DailyClosingTriggerType.AUTO,
                 leftoverModeOverride = settings.autoClosingLeftoverMode,
                 applyStockLeftoverRule = true,

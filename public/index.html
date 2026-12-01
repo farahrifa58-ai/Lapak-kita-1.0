@@ -1003,6 +1003,7 @@
     import {
       getFirestore,
       doc,
+      getDoc,
       setDoc,
       writeBatch,
       increment,
@@ -1208,21 +1209,45 @@
       return `${cleanCode}_${getProductId(p)}`;
     }
 
-    function getWibDateString() {
+    function getWibDateParts(nowDate = new Date()) {
       try {
         const parts = new Intl.DateTimeFormat("en-CA", {
           timeZone: "Asia/Jakarta",
           year: "numeric",
           month: "2-digit",
-          day: "2-digit"
-        }).formatToParts(new Date());
-        const y = parts.find((x) => x.type === "year")?.value || "";
-        const m = parts.find((x) => x.type === "month")?.value || "";
-        const d = parts.find((x) => x.type === "day")?.value || "";
-        if (y && m && d) return `${y}-${m}-${d}`;
+          day: "2-digit",
+          hour: "2-digit",
+          hourCycle: "h23"
+        }).formatToParts(nowDate);
+        const y = Number(parts.find((x) => x.type === "year")?.value || 0);
+        const m = Number(parts.find((x) => x.type === "month")?.value || 0);
+        const d = Number(parts.find((x) => x.type === "day")?.value || 0);
+        const h = Number(parts.find((x) => x.type === "hour")?.value || 0);
+        if (y > 0 && m > 0 && d > 0) {
+          return { year: y, month: m, day: d, hour: h };
+        }
       } catch (_) {}
-      const now = new Date(Date.now() + 7 * 60 * 60 * 1000);
-      return now.toISOString().slice(0, 10);
+      const shifted = new Date(nowDate.getTime() + 7 * 60 * 60 * 1000);
+      return {
+        year: shifted.getUTCFullYear(),
+        month: shifted.getUTCMonth() + 1,
+        day: shifted.getUTCDate(),
+        hour: shifted.getUTCHours()
+      };
+    }
+
+    function getWibDateString() {
+      const p = getWibDateParts();
+      return `${String(p.year).padStart(4, "0")}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+    }
+
+    function getWibOperationalCycleDateString(resetHour = 17) {
+      const p = getWibDateParts();
+      const utcDay = new Date(Date.UTC(p.year, p.month - 1, p.day));
+      if (resetHour > 0 && p.hour >= resetHour) {
+        utcDay.setUTCDate(utcDay.getUTCDate() + 1);
+      }
+      return utcDay.toISOString().slice(0, 10);
     }
 
     function getProductStock(p) {
@@ -1786,13 +1811,17 @@
         const numId = Number(id);
         const next = Math.max(0, (Number(draftStockAdditions[numId]) || 0) - 1);
         if (next === 0) delete draftStockAdditions[numId];
-        else draftStockAdditions[numId] = next;
+        else {
+          draftStockAdditions[numId] = next;
+          ensureBatchSubmissionId();
+        }
         renderExistingProducts();
         updateStickyBar();
       } else if (action === "stock-add") {
         const numId = Number(id);
         const delta = Number(btn.dataset.delta) || 1;
         draftStockAdditions[numId] = Math.min(5000, (Number(draftStockAdditions[numId]) || 0) + delta);
+        ensureBatchSubmissionId();
         renderExistingProducts();
         updateStickyBar();
       }
@@ -1804,7 +1833,10 @@
       const numId = Number(input.dataset.id);
       const val = Math.max(0, Math.min(5000, Math.round(Number(input.value) || 0)));
       if (val === 0) delete draftStockAdditions[numId];
-      else draftStockAdditions[numId] = val;
+      else {
+        draftStockAdditions[numId] = val;
+        ensureBatchSubmissionId();
+      }
       input.classList.toggle("has-value", val > 0);
       updateStickyBar();
     });
@@ -1921,10 +1953,22 @@
 
       const submissionId = ensureBatchSubmissionId();
       const cleanNote = (deliveryNoteInput.value || "").trim().slice(0, 200);
-      const wibDateStr = getWibDateString();
+      const wibOperationalDateStr = getWibOperationalCycleDateString(17);
       const vendorProducts = getVendorProductsList(vendorData);
       const productByLocalId = new Map(vendorProducts.map((p) => [getProductId(p), p]));
-      const hasAtomicStockAdditions = stockAdditionsPayload.length > 0;
+
+      const enrichedStockAdditions = stockAdditionsPayload.map((item) => {
+        const prod = productByLocalId.get(item.localProductId);
+        const logId = `log_${submissionId}_${item.localProductId}`;
+        return {
+          localProductId: Number(item.localProductId),
+          addedQty: Math.round(Number(item.addedQty)),
+          deliveryId: logId,
+          productName: String(prod?.name || "Produk").trim().slice(0, 100),
+          unit: String(prod?.unit || "pcs").trim().slice(0, 20)
+        };
+      });
+      const hasAtomicStockAdditions = enrichedStockAdditions.length > 0;
 
       const submissionPayload = {
         ownerUid: vendorData.ownerUid,
@@ -1933,7 +1977,7 @@
         status: "PENDING",
         newProducts: newProductsPayload,
         editedProducts: editedProductsPayload,
-        stockAdditions: stockAdditionsPayload,
+        stockAdditions: enrichedStockAdditions,
         note: cleanNote,
         stockAppliedAtomically: hasAtomicStockAdditions,
         createdAt: serverTimestamp(),
@@ -1944,15 +1988,16 @@
         const batch = writeBatch(activeDb);
 
         // 1. Atomic WriteBatch for every stock addition:
-        //    (a) Immutable deposit log in `supplier_logs/{logId}`
+        //    (a) Immutable deposit log in `supplier_logs/{logId}` with unique deliveryId
         //    (b) Atomic `increment(Number(qty))` on `owners/{ownerUid}/products/{productId}.stock`
-        for (const addItem of stockAdditionsPayload) {
+        //        (verifies doc existence via getDoc if snapshot cache is not yet ready so existing stock is never overwritten)
+        for (const addItem of enrichedStockAdditions) {
           const prod = productByLocalId.get(addItem.localProductId);
           const qty = Math.round(Number(addItem.addedQty));
           if (!prod || qty <= 0) continue;
 
           const cloudProductId = resolveCloudProductId(vendorData.vendorCode, prod);
-          const logId = `log_${submissionId}_${addItem.localProductId}`;
+          const logId = addItem.deliveryId;
           const logRef = doc(activeDb, "supplier_logs", logId);
           batch.set(logRef, {
             ownerUid: vendorData.ownerUid,
@@ -1960,19 +2005,35 @@
             writeToken: activeWriteToken,
             productId: cloudProductId,
             localProductId: Number(addItem.localProductId),
-            productName: String(prod?.name || "Produk").trim().slice(0, 100),
+            productName: addItem.productName || "Produk",
             supplierName: String(vendorData.sellerName || "Penyetor").trim().slice(0, 100),
-            unit: String(prod?.unit || "pcs").trim().slice(0, 20),
+            unit: addItem.unit || "pcs",
             qty: Number(qty),
             note: cleanNote,
-            cycleDate: wibDateStr,
+            cycleDate: wibOperationalDateStr,
             timestamp: serverTimestamp(),
             createdAt: serverTimestamp()
           });
 
           const ownerProdRef = doc(activeDb, "owners", vendorData.ownerUid, "products", cloudProductId);
-          const liveEntry = liveOwnerProducts.get(cloudProductId);
-          if (liveEntry && liveEntry.exists) {
+          let liveEntry = liveOwnerProducts.get(cloudProductId);
+          let docExistsOnServer = liveEntry && liveEntry.exists === true;
+          if (!docExistsOnServer) {
+            try {
+              const serverSnap = await getDoc(ownerProdRef);
+              if (serverSnap.exists()) {
+                docExistsOnServer = true;
+                const d = serverSnap.data();
+                liveOwnerProducts.set(cloudProductId, {
+                  exists: true,
+                  stock: Math.max(0, Math.round(Number(d?.stock ?? 0))),
+                  data: d
+                });
+              }
+            } catch (_) {}
+          }
+
+          if (docExistsOnServer) {
             batch.update(ownerProdRef, {
               stock: increment(Number(qty)),
               lastWriteToken: activeWriteToken,

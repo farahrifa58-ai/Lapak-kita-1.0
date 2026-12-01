@@ -23,9 +23,10 @@ import com.example.data.model.*
         OperatingExpense::class,
         SellerStatusHistory::class,
         AppSettings::class,
-        DailyClosingArchive::class
+        DailyClosingArchive::class,
+        ProcessedWebDelivery::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -123,6 +124,27 @@ abstract class LapakDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `processed_web_deliveries` (
+                        `deliveryKey` TEXT NOT NULL,
+                        `submissionId` TEXT NOT NULL,
+                        `vendorCode` TEXT NOT NULL,
+                        `productId` INTEGER NOT NULL,
+                        `productName` TEXT NOT NULL,
+                        `qty` INTEGER NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `deliveryTimestamp` INTEGER NOT NULL,
+                        `processedAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`deliveryKey`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun sanitizeUidForStorage(uid: String): String {
             val cleaned = uid.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(64)
             require(cleaned.isNotBlank()) { "UID akun wajib diisi untuk penyimpanan lokal terisolasi." }
@@ -152,7 +174,15 @@ abstract class LapakDatabase : RoomDatabase() {
                         LapakDatabase::class.java,
                         dbName
                     )
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                        .addMigrations(
+                            MIGRATION_1_2,
+                            MIGRATION_2_3,
+                            MIGRATION_3_4,
+                            MIGRATION_4_5,
+                            MIGRATION_5_6,
+                            MIGRATION_6_7,
+                            MIGRATION_7_8
+                        )
                         .fallbackToDestructiveMigration()
                         .build()
                     userInstances[safeUid] = instance

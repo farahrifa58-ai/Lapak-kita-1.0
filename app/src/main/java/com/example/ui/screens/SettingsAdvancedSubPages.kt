@@ -170,7 +170,7 @@ internal fun AutoClosingSubPage(
 
         Spacer(Modifier.height(8.dp))
 
-        val presets = listOf(17 to 0, 20 to 0, 21 to 0, 22 to 0, 23 to 0)
+        val presets = listOf(16 to 59, 17 to 0, 20 to 0, 21 to 0, 22 to 0, 23 to 0)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(presets) { (ph, pm) ->
                 FilterChip(

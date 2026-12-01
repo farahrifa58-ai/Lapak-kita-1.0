@@ -295,6 +295,22 @@ interface LapakDao {
     @Query("DELETE FROM daily_closing_archives")
     suspend fun clearDailyClosingArchives()
 
+    // Deduplicated Web Penyetor Deliveries
+    @Query("SELECT * FROM processed_web_deliveries WHERE deliveryKey = :deliveryKey LIMIT 1")
+    suspend fun getProcessedWebDelivery(deliveryKey: String): ProcessedWebDelivery?
+
+    @Query("SELECT * FROM processed_web_deliveries WHERE deliveryTimestamp >= :sinceMillis ORDER BY deliveryTimestamp ASC")
+    suspend fun getProcessedWebDeliveriesSince(sinceMillis: Long): List<ProcessedWebDelivery>
+
+    @Query("SELECT * FROM processed_web_deliveries ORDER BY deliveryTimestamp DESC")
+    suspend fun getAllProcessedWebDeliveriesDirect(): List<ProcessedWebDelivery>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertProcessedWebDelivery(entry: ProcessedWebDelivery): Long
+
+    @Query("DELETE FROM processed_web_deliveries")
+    suspend fun clearProcessedWebDeliveries()
+
     // Backup & Restore
     @Query("SELECT * FROM shop_profiles")
     suspend fun getAllShopProfiles(): List<ShopProfile>
