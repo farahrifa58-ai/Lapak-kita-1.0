@@ -322,7 +322,9 @@ class MainActivity : ComponentActivity() {
                                 GoogleAuthHelper.signOut(context)
                             }
                             is LoginDeviceCheckResult.OfflineFallback -> {
-                                authError = "Perlu koneksi internet untuk memverifikasi akun Google pertama kali."
+                                authError = onlineCheck.message.ifBlank {
+                                    "Perlu koneksi internet untuk memverifikasi akun Google pertama kali."
+                                }
                                 gateState = AccessGateState.RequireGoogleSignIn()
                                 GoogleAuthHelper.signOut(context)
                             }

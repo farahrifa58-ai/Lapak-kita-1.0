@@ -125,6 +125,7 @@ dependencies {
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)
+  implementation(libs.play.services.auth)
   // implementation(libs.firebase.appcheck.recaptcha)
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
@@ -156,5 +157,16 @@ tasks.register<Copy>("copyDebugApkToPublic") {
   from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
   into(rootProject.layout.projectDirectory.dir("public"))
   rename { "LapakKita.apk" }
+}
+
+tasks.register("copyDebugApkToRoot") {
+  dependsOn("assembleDebug")
+  val apkInput = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
+  val apkOutput = rootProject.layout.projectDirectory.file("LapakKita.apk")
+  inputs.file(apkInput)
+  outputs.file(apkOutput)
+  doLast {
+    apkInput.get().asFile.copyTo(apkOutput.asFile, overwrite = true)
+  }
 }
 

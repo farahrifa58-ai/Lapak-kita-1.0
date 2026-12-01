@@ -1,11 +1,17 @@
 package com.example.ui.auth
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -55,6 +61,7 @@ import com.example.ui.components.neuInset
 import com.example.ui.theme.LocalLapakColors
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -85,6 +92,126 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var statusStep by remember { mutableStateOf<String?>(null) }
+    var pendingPrimaryDiagnostic by remember { mutableStateOf<String?>(null) }
+
+    suspend fun completeFirebaseUserVerification() {
+        val fbUser = Firebase.auth.currentUser
+        if (fbUser == null) {
+            onSetAuthError(
+                "[Sesi Kosong] Login Google selesai namun sesi Firebase Auth tidak ditemukan. Silakan coba lagi."
+            )
+            return
+        }
+
+        val email = fbUser.email?.trim().orEmpty()
+        val displayName = fbUser.displayName?.trim().orEmpty()
+        statusStep = "Memeriksa status akun & perangkat..."
+
+        when (
+            val check = activationAuthRepository.verifySingleDeviceOnLogin(
+                uid = fbUser.uid,
+                email = email,
+                currentDeviceId = currentDeviceId
+            )
+        ) {
+            is LoginDeviceCheckResult.Allowed -> {
+                licenseStorage.saveOfflineSession(
+                    uid = check.profile.userId,
+                    email = check.profile.email,
+                    businessName = check.profile.businessName,
+                    licenseCode = check.profile.licenseCode,
+                    deviceId = currentDeviceId,
+                    connectedDevicesCount = check.profile.connectedDevicesCount,
+                    isOwnerDevice = check.profile.isOwnerDevice(currentDeviceId),
+                    active = true
+                )
+                onSetAuthError(null)
+                onAuthenticated(check.profile)
+            }
+            is LoginDeviceCheckResult.NotRegistered -> {
+                // Keep Google session active & route to Complete Activation screen!
+                onSetAuthError(null)
+                onRequireActivation(fbUser.uid, email, displayName)
+            }
+            is LoginDeviceCheckResult.BlockedOtherDevice -> {
+                GoogleAuthHelper.signOut(context)
+                licenseStorage.clearSession()
+                onSetAuthError(check.message)
+            }
+            is LoginDeviceCheckResult.InactiveAccount -> {
+                GoogleAuthHelper.signOut(context)
+                licenseStorage.clearSession()
+                onSetAuthError(check.message)
+            }
+            is LoginDeviceCheckResult.OfflineFallback -> {
+                val cached = licenseStorage.getOfflineSession(fbUser.uid)
+                if (cached != null && cached.uid == fbUser.uid) {
+                    onSetAuthError(null)
+                    onAuthenticated(
+                        UserProfileDoc(
+                            userId = cached.uid,
+                            email = cached.email,
+                            businessName = cached.businessName,
+                            licenseCode = cached.licenseCode,
+                            registeredDeviceId = cached.registeredDeviceId,
+                            active = true
+                        )
+                    )
+                } else {
+                    GoogleAuthHelper.signOut(context)
+                    onSetAuthError(
+                        check.message.ifBlank {
+                            "Tidak dapat terhubung ke server Firestore untuk memverifikasi akun. Pastikan koneksi internet aktif lalu coba lagi."
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    val legacyGoogleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        scope.launch {
+            val primaryDiag = pendingPrimaryDiagnostic
+            statusStep = "Memverifikasi kredensial Google..."
+            try {
+                when (
+                    val legacyOutcome = GoogleAuthHelper.handleLegacyGoogleSignInResult(
+                        resultCode = activityResult.resultCode,
+                        data = activityResult.data,
+                        primaryDiagnostic = primaryDiag
+                    )
+                ) {
+                    is GoogleSignInOutcome.Success -> {
+                        completeFirebaseUserVerification()
+                    }
+                    is GoogleSignInOutcome.Error -> {
+                        onSetAuthError(legacyOutcome.message)
+                    }
+                    is GoogleSignInOutcome.Cancelled -> {
+                        if (!legacyOutcome.diagnosticNote.isNullOrBlank()) {
+                            onSetAuthError(legacyOutcome.diagnosticNote)
+                        }
+                    }
+                    is GoogleSignInOutcome.FallbackToLegacySignIn -> {
+                        onSetAuthError(legacyOutcome.primaryDiagnostic)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Kesalahan Fallback Login — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal memproses login Google."}"
+                )
+            } finally {
+                pendingPrimaryDiagnostic = null
+                isLoading = false
+                statusStep = null
+                onAuthFlowRunningChange(false)
+            }
+        }
+    }
 
     fun handleGoogleSignInClick() {
         if (isLoading) return
@@ -93,90 +220,53 @@ fun AuthScreen(
             isLoading = true
             statusStep = "Membuka pemilih akun Google..."
             onAuthFlowRunningChange(true)
+            var launchedLegacyFallback = false
 
             try {
                 when (val outcome = GoogleAuthHelper.signInWithGoogle(context)) {
-                    is GoogleSignInOutcome.Cancelled -> Unit
+                    is GoogleSignInOutcome.Cancelled -> {
+                        if (!outcome.diagnosticNote.isNullOrBlank()) {
+                            onSetAuthError(outcome.diagnosticNote)
+                        }
+                    }
                     is GoogleSignInOutcome.Error -> {
                         onSetAuthError(outcome.message)
                     }
-                    is GoogleSignInOutcome.Success -> {
-                        val fbUser = Firebase.auth.currentUser
-                        if (fbUser == null) {
-                            onSetAuthError("Gagal memuat sesi akun Google. Silakan coba lagi.")
-                            return@launch
-                        }
-
-                        val email = fbUser.email?.trim().orEmpty()
-                        val displayName = fbUser.displayName?.trim().orEmpty()
-                        statusStep = "Memeriksa status akun & perangkat..."
-
-                        when (
-                            val check = activationAuthRepository.verifySingleDeviceOnLogin(
-                                uid = fbUser.uid,
-                                email = email,
-                                currentDeviceId = currentDeviceId
-                            )
-                        ) {
-                            is LoginDeviceCheckResult.Allowed -> {
-                                licenseStorage.saveOfflineSession(
-                                    uid = check.profile.userId,
-                                    email = check.profile.email,
-                                    businessName = check.profile.businessName,
-                                    licenseCode = check.profile.licenseCode,
-                                    deviceId = currentDeviceId,
-                                    connectedDevicesCount = check.profile.connectedDevicesCount,
-                                    isOwnerDevice = check.profile.isOwnerDevice(currentDeviceId),
-                                    active = true
+                    is GoogleSignInOutcome.FallbackToLegacySignIn -> {
+                        pendingPrimaryDiagnostic = outcome.primaryDiagnostic
+                        statusStep = "Membuka Google Sign-In (Mode Kompatibilitas)..."
+                        val intentResult = GoogleAuthHelper.prepareLegacyGoogleSignInIntent(context)
+                        intentResult.fold(
+                            onSuccess = { signInIntent ->
+                                launchedLegacyFallback = true
+                                legacyGoogleSignInLauncher.launch(signInIntent)
+                            },
+                            onFailure = { fallbackErr ->
+                                pendingPrimaryDiagnostic = null
+                                onSetAuthError(
+                                    "[Gagal Membuka Google Sign-In] ${fallbackErr.localizedMessage ?: fallbackErr.javaClass.simpleName}\n\n" +
+                                        "Detail awal (Credential Manager): ${outcome.primaryDiagnostic}"
                                 )
-                                onSetAuthError(null)
-                                onAuthenticated(check.profile)
                             }
-                            is LoginDeviceCheckResult.NotRegistered -> {
-                                // Keep Google session active & route to Complete Activation screen!
-                                onSetAuthError(null)
-                                onRequireActivation(fbUser.uid, email, displayName)
-                            }
-                            is LoginDeviceCheckResult.BlockedOtherDevice -> {
-                                GoogleAuthHelper.signOut(context)
-                                licenseStorage.clearSession()
-                                onSetAuthError(check.message)
-                            }
-                            is LoginDeviceCheckResult.InactiveAccount -> {
-                                GoogleAuthHelper.signOut(context)
-                                licenseStorage.clearSession()
-                                onSetAuthError(check.message)
-                            }
-                            is LoginDeviceCheckResult.OfflineFallback -> {
-                                val cached = licenseStorage.getOfflineSession(fbUser.uid)
-                                if (cached != null && cached.uid == fbUser.uid) {
-                                    onSetAuthError(null)
-                                    onAuthenticated(
-                                        UserProfileDoc(
-                                            userId = cached.uid,
-                                            email = cached.email,
-                                            businessName = cached.businessName,
-                                            licenseCode = cached.licenseCode,
-                                            registeredDeviceId = cached.registeredDeviceId,
-                                            active = true
-                                        )
-                                    )
-                                } else {
-                                    GoogleAuthHelper.signOut(context)
-                                    onSetAuthError(
-                                        check.message.ifBlank {
-                                            "Tidak dapat terhubung ke server. Pastikan koneksi internet aktif saat masuk."
-                                        }
-                                    )
-                                }
-                            }
-                        }
+                        )
+                    }
+                    is GoogleSignInOutcome.Success -> {
+                        completeFirebaseUserVerification()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Kesalahan Autentikasi — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Terjadi kesalahan saat masuk dengan akun Google."}"
+                )
             } finally {
-                isLoading = false
-                statusStep = null
-                onAuthFlowRunningChange(false)
+                if (!launchedLegacyFallback) {
+                    pendingPrimaryDiagnostic = null
+                    isLoading = false
+                    statusStep = null
+                    onAuthFlowRunningChange(false)
+                }
             }
         }
     }
@@ -556,6 +646,12 @@ fun CompleteActivationScreen(
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onSetAuthError(
+                    "[Kesalahan Aktivasi — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Gagal memverifikasi kode aktivasi."}"
+                )
             } finally {
                 isLoading = false
                 statusStep = null
@@ -953,20 +1049,27 @@ private fun GoogleGLogo(size: Dp = 18.dp) {
 }
 
 /**
- * Persistent red alert banner pinned above submit actions until user edits input or taps `×`.
+ * Persistent diagnostic error card pinned above submit actions until dismissed or retried.
+ * Displays full error codes, causes, and a quick copy button for easy troubleshooting.
  */
 @Composable
 private fun PersistentAuthErrorBanner(
     message: String,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val lapakColors = LocalLapakColors.current
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(lapakColors.dangerBg)
-            .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp)
+            .border(
+                width = 1.dp,
+                color = lapakColors.dangerText.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(16.dp)
+            )
+            .padding(start = 14.dp, top = 12.dp, bottom = 10.dp, end = 8.dp)
             .testTag("auth_error_banner")
     ) {
         Row(
@@ -975,33 +1078,71 @@ private fun PersistentAuthErrorBanner(
         ) {
             Icon(
                 imageVector = Icons.Default.ErrorOutline,
-                contentDescription = "Peringatan",
+                contentDescription = "Peringatan Error Autentikasi",
                 tint = lapakColors.dangerText,
                 modifier = Modifier
                     .padding(top = 2.dp)
-                    .size(19.dp)
+                    .size(20.dp)
             )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold,
-                color = lapakColors.dangerText,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(top = 1.dp)
-            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Detail Diagnostik Login",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = lapakColors.dangerText
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = lapakColors.dangerText,
+                    lineHeight = 18.sp
+                )
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(36.dp)
                     .testTag("auth_error_dismiss_button")
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Tutup pesan error",
                     tint = lapakColors.dangerText,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            TextButton(
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("Lapak Kita Auth Error", message))
+                    Toast.makeText(context, "Detail error disalin ke clipboard", Toast.LENGTH_SHORT).show()
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .testTag("auth_error_copy_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = "Salin detail error",
+                    tint = lapakColors.dangerText,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Salin Detail Error",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = lapakColors.dangerText
                 )
             }
         }

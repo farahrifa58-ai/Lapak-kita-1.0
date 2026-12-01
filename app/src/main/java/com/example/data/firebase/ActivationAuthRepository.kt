@@ -1098,13 +1098,28 @@ class ActivationAuthRepository(
             when (e.code) {
                 FirebaseFirestoreException.Code.UNAVAILABLE,
                 FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
-                    LoginDeviceCheckResult.OfflineFallback("Mode Offline: menggunakan sesi lokal perangkat.")
+                    LoginDeviceCheckResult.OfflineFallback(
+                        "[Firestore — ${e.code.name}] Tidak dapat terhubung ke server Firestore. Periksa koneksi internet Anda lalu coba lagi."
+                    )
+                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    LoginDeviceCheckResult.OfflineFallback(
+                        "[Firestore — PERMISSION_DENIED] Akses verifikasi akun ditolak oleh aturan Firestore (${e.localizedMessage ?: "izin tidak cukup"}).\n\n" +
+                            "Saran: Pastikan akun Google valid dan Firestore Rules sudah dideploy."
+                    )
+                FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                    LoginDeviceCheckResult.OfflineFallback(
+                        "[Firestore — UNAUTHENTICATED] Token autentikasi Google tidak diterima server (${e.localizedMessage ?: "sesi kedaluwarsa"}). Silakan masuk ulang."
+                    )
                 else ->
-                    LoginDeviceCheckResult.OfflineFallback("Tidak dapat memverifikasi server saat ini.")
+                    LoginDeviceCheckResult.OfflineFallback(
+                        "[Firestore — ${e.code.name}] Gagal memverifikasi akun di server: ${e.localizedMessage ?: "kesalahan server"}."
+                    )
             }
         } catch (e: Exception) {
             Log.w(TAG, "Online login check exception: ${e.message}")
-            LoginDeviceCheckResult.OfflineFallback("Mode Offline: menggunakan sesi lokal perangkat.")
+            LoginDeviceCheckResult.OfflineFallback(
+                "[Verifikasi Akun — ${e.javaClass.simpleName}] ${e.localizedMessage ?: "Tidak dapat memverifikasi akun saat ini."}"
+            )
         }
     }
 
