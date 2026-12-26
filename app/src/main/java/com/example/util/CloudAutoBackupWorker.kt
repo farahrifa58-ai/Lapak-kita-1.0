@@ -13,7 +13,6 @@ import com.example.R
 import com.example.config.LicenseStorage
 import com.example.data.database.LapakDatabase
 import com.example.data.firebase.FinancialSyncRepository
-import com.example.data.firebase.VendorSyncRepository
 import com.example.data.model.SellerPeriodReportBuilder
 import com.example.data.repository.LapakRepository
 import com.google.firebase.Firebase
@@ -27,7 +26,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Periodic Android WorkManager worker scheduled every 1 hour (when NetworkType.CONNECTED)
  * to automatically back up all local UID-scoped Room data (Sellers, Products, Transactions,
- * Operating Expenses, Seller Settlements, and Daily Closing Archives) to the user's Firestore account.
+ * Operating Expenses, Seller Settlements, and Daily Closing Archives) to the user's private
+ * Firestore backup collections under `users/{uid}/...` (Full Offline Mode — no Web Portal sync).
  */
 class CloudAutoBackupWorker(
     appContext: Context,
@@ -48,7 +48,6 @@ class CloudAutoBackupWorker(
         return@withContext try {
             val primaryDbId = applicationContext.getString(R.string.firestore_database_id).trim()
             val firestoreDb = FirebaseFirestore.getInstance(primaryDbId)
-            val vendorSyncRepo = VendorSyncRepository(firestoreDb)
             val financialSyncRepo = FinancialSyncRepository(firestoreDb)
 
             val roomDb = LapakDatabase.getDatabaseForUser(applicationContext, uid)
@@ -57,24 +56,18 @@ class CloudAutoBackupWorker(
 
             var hadFailure = false
 
-            // 1. Sync Sellers & Products (User catalog + Public Web Portal)
+            // 1. Back up Sellers & Products strictly to private `users/{uid}/vendors/{vendorCode}`
             val sellers = repository.allSellers.first()
             for (seller in sellers) {
                 val snapshot = repository.getSellerSyncSnapshotDirect(seller.id) ?: continue
-                val pubRes = vendorSyncRepo.syncVendorToFirestore(
-                    sellerDetail = snapshot.sellerDetail,
-                    sellerProducts = snapshot.sellerProducts,
-                    shopProfile = snapshot.shopProfile,
-                    appSettings = snapshot.appSettings,
-                    expectedUid = uid
-                )
                 val userRes = financialSyncRepo.syncVendorCatalogToUserCloud(
                     sellerDetail = snapshot.sellerDetail,
                     sellerProducts = snapshot.sellerProducts,
                     sourceDeviceId = deviceId,
-                    expectedUid = uid
+                    expectedUid = uid,
+                    allowStockOverwrite = true
                 )
-                if (pubRes.isFailure || userRes.isFailure) hadFailure = true
+                if (userRes.isFailure) hadFailure = true
             }
 
             // 2. Sync Transactions, Operating Expenses, and Seller Settlements

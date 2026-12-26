@@ -975,6 +975,37 @@ class FinancialSyncRepository(
             }
     }
 
+    suspend fun fetchUserSettingsDirect(ownerUid: String): Result<CloudUserSettingsDoc?> {
+        if (ownerUid.isBlank()) return Result.success(null)
+        val path = "users/$ownerUid"
+        return try {
+            val doc = db.collection("users").document(ownerUid).get().await()
+            if (!doc.exists()) {
+                Result.success(null)
+            } else {
+                Result.success(
+                    CloudUserSettingsDoc(
+                        autoClosingEnabled = doc.getBoolean("autoClosingEnabled"),
+                        autoClosingHour = (doc.get("autoClosingHour") as? Number)?.toInt(),
+                        autoClosingMinute = (doc.get("autoClosingMinute") as? Number)?.toInt(),
+                        autoClosingLeftoverMode = doc.getString("autoClosingLeftoverMode"),
+                        lastClosedDate = doc.getString("lastClosedDate"),
+                        cashierShowOmzet = doc.getBoolean("cashierShowOmzet"),
+                        cashierShowProfit = doc.getBoolean("cashierShowProfit"),
+                        cashierShowExpenses = doc.getBoolean("cashierShowExpenses"),
+                        isFromCache = doc.metadata.isFromCache,
+                        businessName = doc.getString("businessName")?.trim()?.takeIf { it.isNotEmpty() }
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
     fun observeVendorsCatalogRealtime(ownerUid: String): Flow<List<CloudVendorCatalogRecord>> =
         observeVendorsCatalogWithMetadata(ownerUid).map { it.items }
 

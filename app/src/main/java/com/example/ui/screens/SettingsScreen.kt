@@ -80,7 +80,7 @@ fun SettingsScreen(
     val isOwner by viewModel.isOwner.collectAsState()
     val isCloudLoaded by viewModel.isCloudLoaded.collectAsState()
     val isTodayClosed by viewModel.isTodayClosed.collectAsState()
-    val isRecoveringWebStock by viewModel.isRecoveringWebStock.collectAsState()
+    val isRestoringFromCloud by viewModel.isRestoringFromCloud.collectAsState()
     val canAccessExpenses = isOwner || appSettings.cashierShowExpenses
 
     // Dedicated full-screen sub-page navigation (null = main Pengaturan card list)
@@ -213,7 +213,7 @@ fun SettingsScreen(
     var jsonInputForRestore by remember { mutableStateOf("") }
     var showConfirmMarkHistoricalPaid by remember { mutableStateOf(false) }
     var isMarkingHistoricalPaid by remember { mutableStateOf(false) }
-    var showConfirmRecoverWebStock by remember { mutableStateOf(false) }
+    var showConfirmRestoreFirestore by remember { mutableStateOf(false) }
 
     val signedInEmail = remember(viewModel.currentUserId) {
         Firebase.auth.currentUser?.email ?: "Admin Lapak"
@@ -295,7 +295,7 @@ fun SettingsScreen(
             val currentSub = activeSubPage
             LapakTopHeader(
                 title = currentSub?.headerTitle ?: AppStrings.get("settings_title", lang),
-                subtitle = currentSub?.headerSubtitle ?: "Profil lapak, komisi, promosi & cloud",
+                subtitle = currentSub?.headerSubtitle ?: "Profil lapak, komisi, promosi & backup",
                 paletteKey = shopProfile.headerBgColorKey,
                 showBackButton = true,
                 onBackClick = {
@@ -334,13 +334,6 @@ fun SettingsScreen(
                 // =====================================================================
                 val selectedPalette = LapakHeaderPalettes.resolve(selectedHeaderBgKey)
                 val activeTariffLabel = AdminFeeCalculator.formatTariffLabel(appSettings.adminFeeType, appSettings.adminFeeValue)
-                val syncStatusSub = if (isSyncingCloud) {
-                    "Sedang menyinkronkan ke cloud..."
-                } else if (lastCloudSyncAt != null) {
-                    "Firestore aktif • ${syncTimeFormatter.format(Date(lastCloudSyncAt!!))}"
-                } else {
-                    appSettings.webPortalBaseUrl
-                }
                 val activeTemplateLabel = if (appSettings.posterTemplate == PosterTemplate.CUSTOM_IMAGE) {
                     "Gambar Galeri"
                 } else {
@@ -359,7 +352,6 @@ fun SettingsScreen(
                     else -> "Ikuti Sistem"
                 }
                 val langLabel = if (lang == "en") "English" else "Bahasa Indonesia"
-                val clampedDevices = connectedDevicesCount.coerceIn(0, 2)
 
                 LazyColumn(
                     modifier = Modifier
@@ -392,18 +384,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    // 3. Link Portal Web Penyetor
-                    item {
-                        SettingsMenuRowCard(
-                            title = "Link Portal Web Penyetor",
-                            subtitle = syncStatusSub,
-                            icon = Icons.Default.CloudSync,
-                            onClick = { activeSubPage = SettingsSubPage.WEB_PORTAL },
-                            testTag = "menu_web_portal"
-                        )
-                    }
-
-                    // 4. Kustomisasi Promosi
+                    // 3. Kustomisasi Promosi
                     item {
                         SettingsMenuRowCard(
                             title = "Kustomisasi Promosi",
@@ -549,54 +530,6 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
-
-                                Spacer(Modifier.height(12.dp))
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                                Spacer(Modifier.height(12.dp))
-
-                                Text(
-                                    text = "Pemulihan Darurat Stok Web Supplier",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = "Hitung ulang stok produk aktif dari seluruh riwayat setoran Web Supplier pada siklus/hari ini dikurangi total terjual di kasir.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.height(10.dp))
-                                Button(
-                                    onClick = { showConfirmRecoverWebStock = true },
-                                    enabled = !isRecoveringWebStock && !isSyncingCloud,
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.primary
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .testTag("btn_recover_stock_web_supplier_settings")
-                                ) {
-                                    if (isRecoveringWebStock) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text("Memulihkan Stok...", fontWeight = FontWeight.Bold)
-                                    } else {
-                                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = "Pulihkan Stok dari Web Supplier",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
@@ -623,17 +556,17 @@ fun SettingsScreen(
                         )
                     }
 
-                    // 10. Status Akun & Sinkronisasi Cloud
+                    // 10. Backup Otomatis Firestore
                     item {
                         val shortTimeFmt = remember { SimpleDateFormat("HH:mm", Locale("id", "ID")) }
                         val cloudSyncRowLabel = when {
-                            !isOnline -> "Menunggu koneksi internet..."
-                            pendingSync -> "Menunggu sinkronisasi..."
-                            lastCloudSyncAt != null -> "Terakhir tersinkronisasi: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
-                            else -> "Multi-Perangkat • Auto-Backup aktif"
+                            !isOnline -> "Offline • Data tersimpan lokal"
+                            pendingSync -> "Menunggu backup ke Firestore..."
+                            lastCloudSyncAt != null -> "Backup terakhir: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
+                            else -> "Full Offline • Backup otomatis tiap 1 jam"
                         }
                         SettingsMenuRowCard(
-                            title = "Status Akun & Sinkronisasi Cloud",
+                            title = "Backup Otomatis Firestore",
                             subtitle = "$signedInEmail • $cloudSyncRowLabel",
                             icon = Icons.Default.CloudDone,
                             onClick = { activeSubPage = SettingsSubPage.AKUN_CLOUD },
@@ -763,11 +696,7 @@ fun SettingsScreen(
                                             connectionTestMessage = msg
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         }
-                                    },
-                                    isRecoveringWebStock = isRecoveringWebStock,
-                                    onRequestRecoverWebStock = if (isOwner) {
-                                        { showConfirmRecoverWebStock = true }
-                                    } else null
+                                    }
                                 )
                             }
 
@@ -936,11 +865,7 @@ fun SettingsScreen(
                                     totalActiveProductsCount = totalActiveProductsCount,
                                     totalActiveStockQty = totalActiveStockQty,
                                     isResettingStock = isResettingStock,
-                                    onRequestManualReset = { showConfirmResetStockDialog = true },
-                                    isRecoveringWebStock = isRecoveringWebStock,
-                                    onRequestRecoverWebStock = if (isOwner) {
-                                        { showConfirmRecoverWebStock = true }
-                                    } else null
+                                    onRequestManualReset = { showConfirmResetStockDialog = true }
                                 )
                             }
 
@@ -1047,6 +972,9 @@ fun SettingsScreen(
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         }
                                     },
+                                    onRestoreFromFirestoreClick = if (isOwner) {
+                                        { showConfirmRestoreFirestore = true }
+                                    } else null,
                                     onSignOutClick = {
                                         onSignedOut()
                                     }
@@ -1112,9 +1040,9 @@ fun SettingsScreen(
             text = {
                 Text(
                     text = if (activeProdCount > 0) {
-                        "Sebanyak $activeProdCount produk ($activeQtySum total sisa stok) akan diarsipkan ke riwayat harian lalu direset menjadi 0 di aplikasi dan Portal Web Penyetor. Data transaksi penjualan & setoran tidak akan terhapus."
+                        "Sebanyak $activeProdCount produk ($activeQtySum total sisa stok) akan diarsipkan ke riwayat harian lalu direset menjadi 0 di database lokal perangkat. Data transaksi penjualan & setoran tidak akan terhapus."
                     } else {
-                        "Semua stok produk saat ini sudah 0. Tetap jalankan sinkronisasi reset stok ke Portal Web Penyetor?"
+                        "Semua stok produk saat ini sudah 0. Tetap jalankan proses arsip & reset stok?"
                     },
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -1129,7 +1057,7 @@ fun SettingsScreen(
                             val msg = if (result.resetProductsCount > 0) {
                                 "Berhasil! ${result.resetProductsCount} produk (${result.totalArchivedQty} stok) diarsipkan & direset ke 0."
                             } else {
-                                "Semua stok produk sudah 0 & disinkronkan."
+                                "Semua stok produk sudah 0."
                             }
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
@@ -1204,46 +1132,46 @@ fun SettingsScreen(
         )
     }
 
-    if (showConfirmRecoverWebStock) {
+    if (showConfirmRestoreFirestore) {
         AlertDialog(
-            onDismissRequest = { if (!isRecoveringWebStock) showConfirmRecoverWebStock = false },
+            onDismissRequest = { if (!isRestoringFromCloud) showConfirmRestoreFirestore = false },
             icon = {
                 Icon(
-                    Icons.Default.Restore,
+                    Icons.Default.CloudDownload,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
             title = {
                 Text(
-                    text = "Pulihkan Stok dari Web Supplier?",
+                    text = "Pulihkan dari Backup Firestore?",
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    text = "Sistem akan membaca seluruh riwayat input stok dari Web Supplier pada siklus/hari aktif, menguranginya dengan total terjual di transaksi kasir, lalu menyelaraskan angka stok tiap produk di aplikasi dan server Firestore.",
+                    text = "Data lokal di perangkat ini (penyetor, produk, transaksi, biaya operasional, pembayaran, dan arsip tutup buku) akan digabungkan/diperbarui dari cadangan otomatis Firestore akun Anda.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.recoverStockFromWebSupplier { _, msg ->
-                            showConfirmRecoverWebStock = false
+                        viewModel.restoreFromFirestoreBackup { _, msg ->
+                            showConfirmRestoreFirestore = false
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
                     },
-                    enabled = !isRecoveringWebStock,
-                    modifier = Modifier.testTag("confirm_recover_web_stock_button")
+                    enabled = !isRestoringFromCloud,
+                    modifier = Modifier.testTag("confirm_restore_firestore_backup_button")
                 ) {
-                    Text(if (isRecoveringWebStock) "Memulihkan..." else "Ya, Pulihkan Stok", fontWeight = FontWeight.Bold)
+                    Text(if (isRestoringFromCloud) "Memulihkan..." else "Ya, Pulihkan Data", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { showConfirmRecoverWebStock = false },
-                    enabled = !isRecoveringWebStock
+                    onClick = { showConfirmRestoreFirestore = false },
+                    enabled = !isRestoringFromCloud
                 ) {
                     Text("Batal")
                 }

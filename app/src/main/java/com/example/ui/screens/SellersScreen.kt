@@ -71,8 +71,6 @@ fun SellersScreen(
     var stockDetailTargetSeller by remember { mutableStateOf<SellerDetailItem?>(null) }
     var addStockTargetSellerId by remember { mutableStateOf<Long?>(null) }
     var editStockTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
-    var webLinkTargetSeller by remember { mutableStateOf<Seller?>(null) }
-    var showShareAllLinksDialog by remember { mutableStateOf(false) }
     var editTargetSeller by remember { mutableStateOf<Seller?>(null) }
     var deleteTargetSeller by remember { mutableStateOf<Seller?>(null) }
     var addProductTargetSellerId by remember { mutableStateOf<Long?>(null) }
@@ -123,7 +121,7 @@ fun SellersScreen(
         topBar = {
             LapakTopHeader(
                 title = AppStrings.get("sellers_title", lang),
-                subtitle = "${sellersWithStats.size} penyetor terdaftar • Web Penyetor aktif",
+                subtitle = "${sellersWithStats.size} penyetor terdaftar • Mode Offline",
                 paletteKey = shopProfile.headerBgColorKey,
                 roleBadgeIsOwner = isOwner,
                 onRoleBadgeClick = { viewModel.openRoleSwitchDialog() }
@@ -179,45 +177,6 @@ fun SellersScreen(
                     ),
                     singleLine = true
                 )
-            }
-
-            // Bulk Share All Active Vendor Links to WhatsApp Group Button
-            item {
-                val activeCount = remember(rawSellers) { rawSellers.count { it.status == SellerStatus.AKTIF } }
-                FilledTonalButton(
-                    onClick = { showShareAllLinksDialog = true },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = lapakColors.whatsappBg,
-                        contentColor = lapakColors.whatsappText
-                    ),
-                    border = BorderStroke(1.dp, lapakColors.whatsappText.copy(alpha = 0.28f)),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("btn_share_all_vendor_links")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Groups,
-                        contentDescription = null,
-                        modifier = Modifier.size(19.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Bagikan Link Semua Penyetor ($activeCount Aktif)",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = Icons.Default.Share,
-                        contentDescription = null,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
             }
 
             // Status Filter Chips
@@ -457,7 +416,6 @@ fun SellersScreen(
                         onRecordPayment = { paymentTargetSellerDetail = item },
                         onAddStock = { addStockTargetSellerId = item.seller.id },
                         onEditStock = { prodItem -> editStockTargetProduct = prodItem },
-                        onOpenWebLink = { webLinkTargetSeller = item.seller },
                         onSendWhatsAppSlip = {
                             val (feeType, feeVal) = AdminFeeCalculator.resolveEffectiveFee(item.seller, appSettings)
                             val sectionForSlip = periodSection ?: SellerPeriodSection(
@@ -692,82 +650,6 @@ fun SellersScreen(
                 )
             },
             onDismiss = { editStockTargetProduct = null }
-        )
-    }
-
-    // Vendor Web Link Dialog ("Link Web Penyetor") — manual sync only (no auto-write on open)
-    webLinkTargetSeller?.let { selectedSeller ->
-        // Always read freshest seller row (in case vendorCode/writeToken was just generated)
-        val freshSeller = remember(selectedSeller.id, rawSellers) {
-            rawSellers.firstOrNull { it.id == selectedSeller.id } ?: selectedSeller
-        }
-        val portalUrl = remember(freshSeller, appSettings) { viewModel.buildVendorPortalUrl(freshSeller) }
-        val shareText = remember(freshSeller, appSettings, shopProfile) { viewModel.buildVendorPortalShareText(freshSeller) }
-        var syncStatusLabel by remember(freshSeller.id) { mutableStateOf("Tekan 'Sinkronkan' jika ingin memperbarui data di Web Portal") }
-        var isSyncedOk by remember(freshSeller.id) { mutableStateOf(true) }
-
-        VendorWebLinkDialog(
-            seller = freshSeller,
-            appSettings = appSettings,
-            portalUrl = portalUrl,
-            shareText = shareText,
-            isSyncing = isSyncingCloud,
-            syncStatusText = syncStatusLabel,
-            isSyncedOk = isSyncedOk,
-            onSyncNow = {
-                syncStatusLabel = "Menyinkronkan data & token ke Web Portal..."
-                viewModel.syncSingleSellerToCloud(freshSeller.id, showSuccessFeedback = true) { ok, msg ->
-                    isSyncedOk = ok
-                    syncStatusLabel = if (ok) {
-                        "Tersinkron ke Web Portal"
-                    } else {
-                        "Gagal sinkron: $msg"
-                    }
-                }
-            },
-            onCopyLink = {
-                viewModel.copyToClipboard(context, portalUrl)
-            },
-            onCopyToken = {
-                viewModel.copyToClipboard(context, freshSeller.writeToken)
-            },
-            onShareWhatsApp = {
-                viewModel.shareTextToWhatsApp(context, shareText, freshSeller.whatsappNumber)
-            },
-            onDismiss = { webLinkTargetSeller = null }
-        )
-    }
-
-    // Bulk Share All Active Vendor Links Dialog (Grup WA) — manual sync only (no auto-write on open)
-    if (showShareAllLinksDialog) {
-        val activeSellerCount = remember(rawSellers) { rawSellers.count { it.status == SellerStatus.AKTIF } }
-        val bulkMessageText = remember(rawSellers, appSettings, shopProfile) {
-            viewModel.buildAllActiveVendorLinksShareText(rawSellers)
-        }
-        var bulkSyncStatus by remember { mutableStateOf("Tekan 'Sinkronkan' jika ingin mengirim pembaruan terbaru ke Web Portal") }
-        var bulkSyncedOk by remember { mutableStateOf(true) }
-
-        ShareAllVendorLinksDialog(
-            activeSellerCount = activeSellerCount,
-            messageText = bulkMessageText,
-            isSyncing = isSyncingCloud,
-            syncStatusText = bulkSyncStatus,
-            isSyncedOk = bulkSyncedOk,
-            onSyncNow = {
-                bulkSyncStatus = "Menyinkronkan semua token penyetor ke Cloud..."
-                viewModel.syncAllVendorsToCloud { ok, msg ->
-                    bulkSyncedOk = ok
-                    bulkSyncStatus = if (ok) "Semua link & token penyetor aktif tersinkron di Cloud" else msg
-                }
-            },
-            onShareWhatsAppGroup = {
-                viewModel.shareTextToWhatsApp(context, bulkMessageText, null)
-            },
-            onCopyAllLinks = {
-                viewModel.copyToClipboard(context, bulkMessageText)
-                Toast.makeText(context, "Daftar semua link penyetor disalin!", Toast.LENGTH_SHORT).show()
-            },
-            onDismiss = { showShareAllLinksDialog = false }
         )
     }
 
@@ -1044,7 +926,7 @@ fun SellersScreen(
     deleteTargetProduct?.let { prodDetail ->
         DeleteConfirmDialog(
             title = "Hapus Produk",
-            message = "Apakah Anda yakin ingin menghapus produk '${prodDetail.product.name}' milik ${prodDetail.seller.name}? Perubahan akan langsung disinkronkan ke Web Portal.",
+            message = "Apakah Anda yakin ingin menghapus produk '${prodDetail.product.name}' milik ${prodDetail.seller.name}?",
             onConfirm = {
                 viewModel.deleteProduct(prodDetail.product) {
                     deleteTargetProduct = null
@@ -1190,7 +1072,6 @@ fun SellerCard(
     onRecordPayment: () -> Unit,
     onAddStock: () -> Unit,
     onEditStock: (ProductDetailItem) -> Unit,
-    onOpenWebLink: () -> Unit,
     onSendWhatsAppSlip: () -> Unit = {},
     onViewReceipt: () -> Unit,
     onViewStock: () -> Unit,
@@ -1731,56 +1612,26 @@ fun SellerCard(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-
-            // Secondary Action Row: "Kirim Slip ke WhatsApp" + "Link Web Penyetor"
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (isOwner) {
-                    FilledTonalButton(
-                        onClick = onSendWhatsAppSlip,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = lapakColors.whatsappBg,
-                            contentColor = lapakColors.whatsappText
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("seller_send_wa_slip_btn_${item.seller.id}")
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = "Kirim Slip ke WhatsApp", modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "Kirim Slip WA",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
+            // Secondary Action Row: "Kirim Slip ke WhatsApp" (Owner only)
+            if (isOwner) {
+                Spacer(Modifier.height(8.dp))
                 FilledTonalButton(
-                    onClick = onOpenWebLink,
+                    onClick = onSendWhatsAppSlip,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (isOwner) MaterialTheme.colorScheme.secondaryContainer else lapakColors.whatsappBg,
-                        contentColor = if (isOwner) MaterialTheme.colorScheme.onSecondaryContainer else lapakColors.whatsappText
+                        containerColor = lapakColors.whatsappBg,
+                        contentColor = lapakColors.whatsappText
                     ),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .testTag("vendor_web_link_btn_${item.seller.id}")
+                        .testTag("seller_send_wa_slip_btn_${item.seller.id}")
                 ) {
-                    Icon(Icons.Default.Forum, contentDescription = "Link Web Penyetor", modifier = Modifier.size(15.dp))
+                    Icon(Icons.Default.Send, contentDescription = "Kirim Slip ke WhatsApp", modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = if (isOwner) "Link Web" else "Link Web Penyetor (WhatsApp)",
+                        text = "Kirim Slip WA",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,

@@ -79,7 +79,7 @@ fun FinancialReportScreen(
         topBar = {
             LapakTopHeader(
                 title = "Laporan Keuangan",
-                subtitle = if (isSyncingFinancials) "Menyinkronkan ke cloud..." else report.periodLabel,
+                subtitle = if (isSyncingFinancials) "Menyimpan backup ke Firestore..." else report.periodLabel,
                 paletteKey = shopProfile.headerBgColorKey,
                 showBackButton = true,
                 onBackClick = { viewModel.navigateTo(AppScreen.DASHBOARD) },
@@ -87,11 +87,11 @@ fun FinancialReportScreen(
                 onRoleBadgeClick = { viewModel.openRoleSwitchDialog() },
                 actions = {
                     HeaderActionIconButton(
-                        icon = Icons.Default.CloudSync,
-                        contentDescription = "Sinkronkan Laporan ke Cloud",
+                        icon = Icons.Default.CloudUpload,
+                        contentDescription = "Backup Laporan ke Firestore",
                         onClick = {
                             if (!isSyncingFinancials) {
-                                viewModel.syncAllFinancialDataWithCloud { ok, msg ->
+                                viewModel.flushPendingCloudBackup { _, msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 }
                             }

@@ -64,8 +64,8 @@ fun TutorialGuideDialog(
                         "Masuk ke tab Penyetor di bawah, lalu tekan tombol (+) di kanan bawah. Isi nama dapur penyetor, nomor WA, dan atur tarif khusus jika penyetor tersebut berbeda."
                     ),
                     TutorialStep(
-                        "4. Bagikan Link Web Penyetor ke Penjual",
-                        "Pada kartu penyetor, tekan tombol Link Web Penyetor lalu klik Kirim Link via WhatsApp. Penjual cukup membuka link tersebut di browser HP tanpa perlu instal aplikasi!"
+                        "4. Cadangkan Data Secara Berkala",
+                        "Aplikasi berjalan full offline di HP Anda. Backup otomatis ke Firestore berjalan tiap 1 jam saat online, dan Anda juga dapat backup manual ke Google Drive lewat Pengaturan > Cadangan & Pemulihan."
                     )
                 )
             ),
@@ -73,20 +73,20 @@ fun TutorialGuideDialog(
                 number = 2,
                 shortTab = "Alur 2",
                 title = "Terima Titipan Harian & Update Stok",
-                summary = "Dua cara mudah menerima titipan pagi/harian: otomatis dari Web Penyetor atau input manual di HP Admin.",
+                summary = "Catat titipan harian langsung di HP Anda dengan cepat tanpa perlu koneksi internet.",
                 icon = Icons.Default.Inventory2,
                 steps = listOf(
                     TutorialStep(
-                        "Cara A (Otomatis): Penjual Kirim Lewat Web Penyetor",
-                        "Penjual membuka link WA miliknya, tambah/edit produk (uang bersih terhitung otomatis), isi kolom 'Stok Kiriman Hari Ini', lalu tekan 'Kirim & Simpan ke Lapak'."
+                        "Cara A: Tombol + Terima Titipan di Dashboard",
+                        "Tekan tombol '+ Terima Titipan' di Dashboard, pilih dapur penyetor, pilih produk, masukkan jumlah titipan, lalu simpan."
                     ),
                     TutorialStep(
-                        "Stok Otomatis Masuk & Muncul Notifikasi",
-                        "Begitu penjual mengirim data, aplikasi Admin otomatis menerima produk baru/stok tambahan, mencatatnya sebagai 'Kiriman via Web Penyetor', dan menampilkan banner notifikasi."
+                        "Cara B: Tambah / Edit Stok di Tab Penyetor & Jualan",
+                        "Buka tab Penyetor atau Jualan lalu tekan 'Tambah Stok' atau ikon edit stok pada kartu produk untuk menambah atau menyesuaikan sisa stok."
                     ),
                     TutorialStep(
-                        "Cara B (Manual): Tombol + Terima Titipan",
-                        "Jika penjual langsung mengantar tanpa web, cukup tekan tombol '+ Terima Titipan' di Dashboard (atau 'Tambah Stok' di halaman Penyetor), pilih dapur, produk, dan jumlah titipannya."
+                        "Tersimpan Instan & Auto-Backup Firestore",
+                        "Seluruh perubahan stok tersimpan instan di database lokal HP (full offline) dan otomatis dicadangkan ke Firestore saat HP terhubung internet."
                     )
                 )
             ),

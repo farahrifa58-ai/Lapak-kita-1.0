@@ -581,7 +581,7 @@ private fun AuthenticatedAppShell(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.CloudDone,
-                                contentDescription = "Sinkronisasi Web Penyetor",
+                                contentDescription = "Informasi Aplikasi",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -589,7 +589,7 @@ private fun AuthenticatedAppShell(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Update Web Penyetor",
+                                text = "Info Operasional",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
@@ -657,9 +657,9 @@ private fun AuthenticatedAppShell(
                             Icon(
                                 imageVector = if (feedback.isSuccess) Icons.Default.CloudDone else Icons.Default.CloudOff,
                                 contentDescription = if (feedback.isSuccess) {
-                                    "Berhasil Sinkron Web Portal"
+                                    "Backup Firestore Berhasil"
                                 } else {
-                                    "Gagal Sinkron Web Portal"
+                                    "Backup Firestore Gagal"
                                 },
                                 tint = Color.White,
                                 modifier = Modifier.size(22.dp)
@@ -668,9 +668,9 @@ private fun AuthenticatedAppShell(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = if (feedback.isSuccess) {
-                                        "Tersinkron ke Web Portal"
+                                        "Backup Firestore Berhasil"
                                     } else {
-                                        "Gagal Sinkron ke Web Portal"
+                                        "Backup Firestore Gagal"
                                     },
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold,
@@ -732,13 +732,13 @@ private fun AuthenticatedAppShell(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Memulihkan data akun Anda...",
+                                text = "Memulihkan backup Firestore...",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Text(
-                                text = "Mengunduh penyetor, produk, transaksi & arsip dari Cloud Firestore",
+                                text = "Mengunduh cadangan penyetor, produk, transaksi & arsip dari Firestore",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.88f),
                                 maxLines = 2,

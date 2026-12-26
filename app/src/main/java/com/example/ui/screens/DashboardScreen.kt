@@ -90,7 +90,7 @@ fun DashboardScreen(
         topBar = {
             LapakTopHeader(
                 title = shopProfile.shopName,
-                subtitle = if (isSyncing) "Menyinkronkan ke cloud..." else AppStrings.get("tagline", lang),
+                subtitle = if (isSyncing) "Menyimpan backup ke Firestore..." else "Mode Full Offline",
                 paletteKey = shopProfile.headerBgColorKey,
                 roleBadgeIsOwner = isOwner,
                 onRoleBadgeClick = { viewModel.openRoleSwitchDialog() },

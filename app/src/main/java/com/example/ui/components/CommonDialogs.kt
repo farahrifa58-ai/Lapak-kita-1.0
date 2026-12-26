@@ -2455,7 +2455,7 @@ fun EditProductDialog(
                     label = { Text("Komisi / Laba Admin per Item (Rp)") },
                     supportingText = {
                         Text(
-                            if (hasCustomItemCommission) "Komisi khusus per item • Langsung sinkron ke Web Penyetor"
+                            if (hasCustomItemCommission) "Komisi khusus per item • Tersimpan otomatis lokal"
                             else "Sesuai tarif aktif • Ubah untuk komisi khusus item ini"
                         )
                     },

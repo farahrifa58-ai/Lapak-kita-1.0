@@ -44,17 +44,17 @@ enum class SettingsSubPage(
 ) {
     PROFIL_LAPAK("Profil Lapak", "Identitas usaha, logo & warna header"),
     BIAYA_ADMIN("Biaya Admin / Komisi Lapak", "Tarif default keuntungan lapak"),
-    WEB_PORTAL("Link Portal Web Penyetor", "Sinkronisasi cloud & tautan penyetor"),
+    WEB_PORTAL("Link Portal Web Penyetor", "Dinonaktifkan (Mode Full Offline)"),
     PROMOSI("Kustomisasi Promosi", "Template poster & teks ajakan"),
     AUTO_CLOSING("Auto Tutup Buku Harian", "Jadwal tutup buku otomatis & aturan sisa stok"),
     KUSTOMISASI_PENGGUNA("Kustomisasi Pengguna (Kasir)", "Atur tampilan Omset, Untung & Operasional di HP Kasir"),
     PRINTER_SETTINGS("Kustomisasi Print & Printer", "Pilih printer Bluetooth & ukuran kertas struk"),
     RESET_STOK("Reset Stok Harian", "Siklus otomatis & reset manual"),
     BIAYA_OPERASIONAL("Biaya Operasional", "Catat pengeluaran rutin lapak"),
-    CADANGAN("Cadangan & Pemulihan", "Google Drive & ekspor/impor file JSON"),
+    CADANGAN("Cadangan & Pemulihan", "Backup manual Google Drive & file JSON"),
     TEMA_BAHASA("Tema & Bahasa", "Tampilan terang/gelap & bahasa"),
     TUTORIAL("Tutorial & Panduan Penggunaan", "4 alur lengkap operasional lapak"),
-    AKUN_CLOUD("Status Akun & Sinkronisasi Cloud", "Akun login, multi-perangkat & cadangan cloud")
+    AKUN_CLOUD("Backup Otomatis Firestore", "Mode full offline • Backup cloud otomatis")
 }
 
 @Composable
@@ -1526,7 +1526,7 @@ internal fun TutorialSubPage(
 
         val quickSummaries = listOf(
             "Alur 1" to "Persiapan Awal, Tarif Komisi & Daftarkan Penyetor",
-            "Alur 2" to "Terima Titipan Harian & Update Stok (Web / Manual)",
+            "Alur 2" to "Terima Titipan Harian & Update Stok (Full Offline)",
             "Alur 3" to "Buat Poster Promosi Pelanggan & Layani Kasir",
             "Alur 4" to "Tutup Lapak, Rekap Untung & Bayar Setoran Penjual"
         )
@@ -1589,28 +1589,27 @@ internal fun AccountCloudSyncSubPage(
     lastCloudSyncAt: Long?,
     syncTimeFormatter: SimpleDateFormat,
     onSyncNowClick: (() -> Unit)? = null,
+    onRestoreFromFirestoreClick: (() -> Unit)? = null,
     onSignOutClick: () -> Unit
 ) {
     val lapakColors = LocalLapakColors.current
-    val clampedDevices = connectedDevicesCount.coerceIn(0, 2)
     val shortHourFormatter = SimpleDateFormat("HH:mm", java.util.Locale("id", "ID"))
     val syncHeadlineText = when {
-        !isOnline -> "Menunggu koneksi internet..."
-        isSyncingCloud -> "Menyinkronkan data ke Cloud..."
-        pendingSync -> "Menunggu sinkronisasi antrean..."
-        lastCloudSyncAt != null -> "Terakhir tersinkronisasi: ${shortHourFormatter.format(Date(lastCloudSyncAt))}"
-        !isCloudLoaded -> "Memulihkan data akun Anda..."
-        else -> "Auto-Backup Cloud Aktif"
+        isSyncingCloud -> "Menyimpan backup ke Firestore..."
+        !isOnline -> "Offline — data tersimpan aman di HP"
+        pendingSync -> "Ada data menunggu backup ke Firestore"
+        lastCloudSyncAt != null -> "Backup terakhir: ${shortHourFormatter.format(Date(lastCloudSyncAt))}"
+        else -> "Auto-Backup Firestore Aktif"
     }
     val syncDetailText = when {
-        !isOnline -> "Perubahan dicatat lokal & otomatis dikirim saat online kembali"
-        pendingSync -> "Ada perubahan lokal menunggu unggah otomatis ke Firestore"
-        lastCloudSyncAt != null -> "Real-time & otomatis tiap 1 jam • ${syncTimeFormatter.format(Date(lastCloudSyncAt))}"
-        else -> "Auto-backup real-time setiap transaksi & berkala tiap 1 jam aktif"
+        !isOnline -> "Database lokal aktif 100% • Backup otomatis lanjut saat online"
+        pendingSync -> "Perubahan lokal akan dicadangkan otomatis ke Firestore"
+        lastCloudSyncAt != null -> "Otomatis tiap 1 jam saat online • ${syncTimeFormatter.format(Date(lastCloudSyncAt))}"
+        else -> "Backup otomatis ke Firestore berjalan tiap 1 jam saat terhubung internet"
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        // Card 1: Akun Google & Lisensi Aktif
+        // Card 1: Akun Google & Mode Aplikasi
         SettingsSubPageCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 NeuIconBadge(
@@ -1627,7 +1626,7 @@ internal fun AccountCloudSyncSubPage(
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Akun Google Login",
+                        text = "Akun Login",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1678,15 +1677,15 @@ internal fun AccountCloudSyncSubPage(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Peran Perangkat Ini",
+                    text = "Mode Aplikasi",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = if (isOwner) "Owner (Akses Penuh)" else "Kasir / Karyawan",
+                    text = "Full Offline (Database Lokal)",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (isOwner) lapakColors.omzetCardAccent else lapakColors.payoutCardAccent,
+                    color = lapakColors.omzetCardAccent,
                     modifier = Modifier.testTag("device_role_label")
                 )
             }
@@ -1697,20 +1696,20 @@ internal fun AccountCloudSyncSubPage(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Status Akun",
+                    text = "Peran Perangkat Ini",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Aktif (Multi-Perangkat)",
+                    text = if (isOwner) "Owner (Akses Penuh)" else "Kasir / Karyawan",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
-                    color = lapakColors.omzetCardAccent
+                    color = if (isOwner) lapakColors.omzetCardAccent else lapakColors.payoutCardAccent
                 )
             }
         }
 
-        // Card 2: Status Sinkronisasi Multi-Perangkat & Auto-Backup
+        // Card 2: Status Backup Otomatis Firestore
         SettingsSubPageCard {
             Surface(
                 color = lapakColors.omzetCardBg,
@@ -1724,47 +1723,41 @@ internal fun AccountCloudSyncSubPage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Devices,
-                            contentDescription = "Sinkronisasi Multi-Perangkat",
-                            tint = lapakColors.omzetCardAccent,
-                            modifier = Modifier.size(22.dp)
+                    Icon(
+                        imageVector = Icons.Default.CloudUpload,
+                        contentDescription = "Backup Otomatis Firestore",
+                        tint = lapakColors.omzetCardAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Backup Otomatis Firestore",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = lapakColors.omzetCardAccent
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "Sinkronisasi Multi-Perangkat Aktif",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = lapakColors.omzetCardAccent
-                            )
-                            Text(
-                                text = syncHeadlineText,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (!isOnline || pendingSync) lapakColors.warningText else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.testTag("cloud_sync_time_status")
-                            )
-                            Text(
-                                text = syncDetailText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = syncHeadlineText,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (!isOnline || pendingSync) lapakColors.warningText else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.testTag("cloud_sync_time_status")
+                        )
+                        Text(
+                            text = syncDetailText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
 
             if (onSyncNowClick != null) {
                 Spacer(Modifier.height(10.dp))
-                OutlinedButton(
+                Button(
                     onClick = onSyncNowClick,
                     enabled = !isSyncingCloud,
                     shape = RoundedCornerShape(12.dp),
@@ -1774,17 +1767,46 @@ internal fun AccountCloudSyncSubPage(
                         .testTag("btn_sync_cloud_now")
                 ) {
                     if (isSyncingCloud) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
                     } else {
                         Icon(
-                            imageVector = if (!isOnline) Icons.Default.CloudOff else Icons.Default.CloudSync,
-                            contentDescription = "Sinkronkan Cloud Sekarang",
+                            imageVector = if (!isOnline) Icons.Default.CloudOff else Icons.Default.CloudUpload,
+                            contentDescription = "Backup Sekarang ke Firestore",
                             modifier = Modifier.size(18.dp)
                         )
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isSyncingCloud) "Menyinkronkan..." else "Sinkronkan Cadangan Cloud Sekarang",
+                        text = if (isSyncingCloud) "Menyimpan Backup..." else "Backup Sekarang ke Firestore",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            if (isOwner && onRestoreFromFirestoreClick != null) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onRestoreFromFirestoreClick,
+                    enabled = !isSyncingCloud,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_restore_firestore_backup")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CloudDownload,
+                        contentDescription = "Pulihkan dari Backup Firestore",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Pulihkan dari Backup Firestore",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -1793,28 +1815,6 @@ internal fun AccountCloudSyncSubPage(
 
             Spacer(Modifier.height(12.dp))
 
-            // Visual 2-slot status row (HP 1 = Owner & HP 2 = Kasir)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                DeviceSlotBadge(
-                    label = "Perangkat 1",
-                    roleHint = "HP Owner (Akses Penuh)",
-                    isConnected = clampedDevices >= 1,
-                    modifier = Modifier.weight(1f)
-                )
-                DeviceSlotBadge(
-                    label = "Perangkat 2",
-                    roleHint = "HP Kasir / Karyawan",
-                    isConnected = clampedDevices >= 2,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // Panduan singkat menghubungkan 2 HP & Privasi Data Keuangan
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(12.dp),
@@ -1834,7 +1834,7 @@ internal fun AccountCloudSyncSubPage(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Anda dapat masuk menggunakan akun Email atau Google yang sama di beberapa perangkat sekaligus (HP Owner & HP Kasir). Data produk, stok, transaksi, dan laporan tersinkronisasi otomatis secara real-time.",
+                        text = "Seluruh transaksi, stok, penyetor, dan laporan disimpan langsung di HP (Full Offline) sehingga tetap lancar tanpa internet. Portal web penyetor & database online real-time telah dinonaktifkan. Yang online hanya backup otomatis ke Firestore serta backup manual ke Google Drive.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
