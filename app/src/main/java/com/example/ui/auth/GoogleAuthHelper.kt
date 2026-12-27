@@ -213,10 +213,12 @@ object GoogleAuthHelper {
 
             val guidance = when (statusCode) {
                 CommonStatusCodes.DEVELOPER_ERROR ->
-                    "Sidik jari SHA-1 / SHA-256 keystore APK ini belum terdaftar di Firebase Console untuk package " +
-                        "com.aistudio.lapakkita.rfldev, atau default_web_client_id tidak cocok.\n\n" +
-                        "Solusi: Tambahkan SHA-1 & SHA-256 build ini di Firebase Console > Project Settings > Android App " +
-                        "(hapus SHA-1 lama jika batas OAuth client penuh), lalu unduh google-services.json terbaru."
+                    "Sidik jari SHA-1 APK ini belum terdaftar di proyek Firebase gen-lang-client-0676480047 " +
+                        "untuk package com.aistudio.lapakkita.rfldev (SHA-1 build ini: " +
+                        "CB:BB:7F:89:88:C4:1F:26:66:CE:87:4C:A0:56:AE:93:21:45:19:F0).\n\n" +
+                        "Penyebab saat ini: Proyek Google Cloud telah mencapai batas maksimal OAuth 2.0 Client ID. " +
+                        "Hapus OAuth Client ID Android lama yang tidak terpakai di console.cloud.google.com/apis/credentials?project=gen-lang-client-0676480047, " +
+                        "lalu daftarkan SHA-1 di atas. Sementara itu Anda bisa masuk menggunakan Email & Password di bawah."
                 GoogleSignInStatusCodes.SIGN_IN_FAILED ->
                     "Konfigurasi OAuth Google Sign-In gagal diverifikasi. Pastikan SHA-1 terdaftar di Firebase Console, " +
                         "Support Email / OAuth Consent Screen sudah diisi, dan Google Play Services diperbarui."

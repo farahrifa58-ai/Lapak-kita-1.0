@@ -342,7 +342,7 @@ fun AuthScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Kasir Titipan & Sinkronisasi Web Penyetor",
+                    text = "Kasir Titipan • Mode Full Offline",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -372,7 +372,7 @@ fun AuthScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Masuk atau daftar dengan akun Google maupun Email & Password untuk langsung membuka Dashboard Lapak Kita.",
+                            text = "Masuk sekali untuk membuka Dashboard Lapak Kita. Setelah masuk, aplikasi berjalan offline dan otomatis backup ke Firestore saat ada input baru.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -685,13 +685,13 @@ fun AuthScreen(
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 AuthFeatureRow(
-                                    icon = Icons.Default.CloudSync,
-                                    text = "Sinkronisasi real-time dengan Portal Web Penyetor",
+                                    icon = Icons.Default.Storage,
+                                    text = "Berjalan penuh offline di database lokal perangkat",
                                     tint = lapakColors.omzetCardAccent
                                 )
                                 AuthFeatureRow(
-                                    icon = Icons.Default.Devices,
-                                    text = "Dukung Multi-Perangkat Real-Time (Kasir & Owner) + Offline-First",
+                                    icon = Icons.Default.CloudUpload,
+                                    text = "Online otomatis hanya saat backup input baru ke Firestore",
                                     tint = lapakColors.omzetCardAccent
                                 )
                             }
