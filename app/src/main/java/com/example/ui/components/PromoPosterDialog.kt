@@ -1,11 +1,12 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,21 +24,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -70,16 +65,21 @@ fun PromoPosterDialog(
     val groupedProducts = remember(readyProducts) {
         PromoPosterGenerator.groupReadyProductsByCategory(readyProducts)
     }
-    val colCount = PromoPosterGenerator.resolveColumnCount(readyProducts.size)
 
     // Live customizable state initialized from Settings -> Kustomisasi Promosi defaults
     var selectedTemplate by remember(appSettings.posterTemplate) { mutableStateOf(appSettings.posterTemplate) }
+    var selectedRatio by remember { mutableStateOf(PosterAspectRatio.PORTRAIT_4_5) }
+    var showPrice by remember { mutableStateOf(true) }
+    var showStock by remember { mutableStateOf(false) }
     var showLogo by remember(appSettings.posterShowLogo) { mutableStateOf(appSettings.posterShowLogo) }
     var showShopName by remember(appSettings.posterShowShopName) { mutableStateOf(appSettings.posterShowShopName) }
     var showContact by remember(appSettings.posterShowContact) { mutableStateOf(appSettings.posterShowContact) }
-    var showStock by remember { mutableStateOf(false) }
     var customBgPath by remember(appSettings.posterCustomBgUri) { mutableStateOf(appSettings.posterCustomBgUri) }
     var isExporting by remember { mutableStateOf(false) }
+
+    val colCount = remember(readyProducts.size, selectedRatio, showPrice) {
+        PromoPosterGenerator.resolveColumnCount(readyProducts.size, selectedRatio, showPrice)
+    }
 
     // Zero-permission Android Photo Picker for custom gallery background
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -101,8 +101,8 @@ fun PromoPosterDialog(
     }
 
     val renderConfig = remember(
-        selectedTemplate, appSettings.posterIntroText, appSettings.posterOutroText,
-        showLogo, showShopName, showContact, showStock, customBgPath
+        selectedTemplate, selectedRatio, appSettings.posterIntroText, appSettings.posterOutroText,
+        showLogo, showShopName, showContact, showStock, showPrice, customBgPath
     ) {
         PosterRenderConfig(
             template = selectedTemplate,
@@ -112,8 +112,25 @@ fun PromoPosterDialog(
             showShopName = showShopName,
             showContact = showContact,
             showStock = showStock,
+            showPrice = showPrice,
+            aspectRatio = selectedRatio,
             customBgPath = customBgPath
         )
+    }
+
+    // Exact WYSIWYG preview bitmap (matches exported WhatsApp/Gallery PNG pixel-for-pixel)
+    var lastRenderedKey by remember { mutableStateOf<Pair<PosterRenderConfig, Int>?>(null) }
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isRenderingPreview by remember { mutableStateOf(true) }
+
+    LaunchedEffect(renderConfig, readyProducts, shopProfile) {
+        isRenderingPreview = true
+        val bmp = withContext(Dispatchers.Default) {
+            PromoPosterGenerator.generatePosterBitmap(context, shopProfile, readyProducts, renderConfig)
+        }
+        previewBitmap = bmp
+        lastRenderedKey = renderConfig to readyProducts.size
+        isRenderingPreview = false
     }
 
     Dialog(
@@ -145,10 +162,12 @@ fun PromoPosterDialog(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${readyProducts.size} menu ready • ${groupedProducts.size} kategori • Layout $colCount kolom",
+                            text = "${readyProducts.size} menu ready • ${groupedProducts.size} kategori • $colCount kolom • ${selectedRatio.label}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     IconButton(onClick = onDismiss) {
@@ -158,7 +177,7 @@ fun PromoPosterDialog(
 
                 HorizontalDivider(color = lapakColors.cardBorder)
 
-                // Scrollable Body: Live Poster Preview + Customization Controls
+                // Scrollable Body: Live Exact-Ratio Poster Preview + Customization Controls
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -166,15 +185,193 @@ fun PromoPosterDialog(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // 1. LIVE BORDERLESS POSTER PREVIEW
-                    PosterLivePreviewCard(
-                        shopProfile = shopProfile,
-                        groupedProducts = groupedProducts,
-                        totalItems = readyProducts.size,
-                        config = renderConfig
-                    )
+                    // 1. LIVE WYSIWYG EXACT-RATIO POSTER PREVIEW
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val maxPreviewHeight = when (selectedRatio) {
+                            PosterAspectRatio.SQUARE_1_1 -> 330.dp
+                            PosterAspectRatio.PORTRAIT_4_5 -> 360.dp
+                            PosterAspectRatio.STORY_9_16 -> 390.dp
+                        }
+                        val availW = maxWidth
+                        val heightFromW = availW / selectedRatio.ratioFloat
+                        val targetW = if (heightFromW <= maxPreviewHeight) {
+                            availW
+                        } else {
+                            maxPreviewHeight * selectedRatio.ratioFloat
+                        }
+                        val targetH = targetW / selectedRatio.ratioFloat
+                        val currentBmp = previewBitmap
 
-                    // 2. TEMPLATE BACKGROUND PICKER
+                        Box(
+                            modifier = Modifier
+                                .size(width = targetW, height = targetH)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(1.dp, lapakColors.cardBorder, RoundedCornerShape(16.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (currentBmp != null) {
+                                Image(
+                                    bitmap = currentBmp.asImageBitmap(),
+                                    contentDescription = "Pratinjau poster promo rasio ${selectedRatio.label}",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+
+                            if (isRenderingPreview && currentBmp != null) {
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 1.8.dp,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = "Memuat...",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. ASPECT RATIO PICKER (1:1, 4:5, 9:16)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Ukuran / Rasio Poster:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${selectedRatio.widthPx} × ${selectedRatio.heightPx} px",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PosterAspectRatio.entries.forEach { ratio ->
+                                val isSelected = selectedRatio == ratio
+                                val containerColor by animateColorAsState(
+                                    targetValue = if (isSelected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    },
+                                    label = "ratio_bg"
+                                )
+                                val tag = when (ratio) {
+                                    PosterAspectRatio.SQUARE_1_1 -> "poster_ratio_1_1"
+                                    PosterAspectRatio.PORTRAIT_4_5 -> "poster_ratio_4_5"
+                                    PosterAspectRatio.STORY_9_16 -> "poster_ratio_9_16"
+                                }
+
+                                Surface(
+                                    onClick = { selectedRatio = ratio },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = containerColor,
+                                    border = BorderStroke(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else lapakColors.cardBorder
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 64.dp)
+                                        .testTag(tag)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        // Miniature proportional frame icon
+                                        val (iconW, iconH) = when (ratio) {
+                                            PosterAspectRatio.SQUARE_1_1 -> 18.dp to 18.dp
+                                            PosterAspectRatio.PORTRAIT_4_5 -> 15.dp to 19.dp
+                                            PosterAspectRatio.STORY_9_16 -> 12.dp to 21.dp
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = iconW, height = iconH)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .border(
+                                                    width = 1.8.dp,
+                                                    color = if (isSelected) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    shape = RoundedCornerShape(3.dp)
+                                                )
+                                                .background(
+                                                    if (isSelected) {
+                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                    } else {
+                                                        Color.Transparent
+                                                    }
+                                                )
+                                        )
+                                        Spacer(Modifier.height(5.dp))
+                                        Text(
+                                            text = ratio.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isSelected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            }
+                                        )
+                                        Text(
+                                            text = ratio.subtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontSize = 9.5.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. TEMPLATE BACKGROUND PICKER
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "Pilih Background Poster:",
@@ -193,7 +390,8 @@ fun PromoPosterDialog(
                                     border = BorderStroke(
                                         width = if (isSelected) 2.dp else 1.dp,
                                         color = if (isSelected) MaterialTheme.colorScheme.primary else lapakColors.cardBorder
-                                    )
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -235,7 +433,8 @@ fun PromoPosterDialog(
                                     border = BorderStroke(
                                         width = if (isGallery) 2.dp else 1.dp,
                                         color = if (isGallery) MaterialTheme.colorScheme.primary else lapakColors.cardBorder
-                                    )
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -260,7 +459,7 @@ fun PromoPosterDialog(
                         }
                     }
 
-                    // 3. QUICK ELEMENT TOGGLES (including Tampilkan Sisa Stok)
+                    // 4. QUICK ELEMENT TOGGLES (including Tampilkan Harga & Tampilkan Sisa Stok)
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
                         border = BorderStroke(1.dp, lapakColors.cardBorder),
@@ -271,8 +470,24 @@ fun PromoPosterDialog(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             PosterToggleRow(
+                                label = "Tampilkan Harga",
+                                subtitle = if (showPrice) {
+                                    "Menampilkan harga jual di sebelah kanan nama menu"
+                                } else {
+                                    "Harga disembunyikan — hanya nama menu yang tampil"
+                                },
+                                checked = showPrice,
+                                testTag = "poster_toggle_show_price",
+                                onCheckedChange = { showPrice = it }
+                            )
+                            HorizontalDivider(color = lapakColors.cardBorder.copy(alpha = 0.6f))
+                            PosterToggleRow(
                                 label = "Tampilkan Sisa Stok",
-                                subtitle = if (showStock) "Menampilkan angka stok kecil (14) di sebelah harga" else "Super ringkas tanpa stok (muat hingga 100+ produk)",
+                                subtitle = when {
+                                    showStock && showPrice -> "Menampilkan angka stok kecil (14) di sebelah harga"
+                                    showStock -> "Menampilkan angka stok kecil (14) di kanan nama menu"
+                                    else -> "Super ringkas tanpa stok (muat hingga 100+ produk)"
+                                },
                                 checked = showStock,
                                 testTag = "poster_toggle_show_stock",
                                 onCheckedChange = { showStock = it }
@@ -311,7 +526,10 @@ fun PromoPosterDialog(
                             if (isExporting) return@Button
                             isExporting = true
                             scope.launch {
-                                val bmp = withContext(Dispatchers.Default) {
+                                val cachedBmp = previewBitmap?.takeIf {
+                                    lastRenderedKey == (renderConfig to readyProducts.size)
+                                }
+                                val bmp = cachedBmp ?: withContext(Dispatchers.Default) {
                                     PromoPosterGenerator.generatePosterBitmap(context, shopProfile, readyProducts, renderConfig)
                                 }
                                 isExporting = false
@@ -327,7 +545,7 @@ fun PromoPosterDialog(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("poster_share_wa_button")
                     ) {
                         if (isExporting) {
@@ -348,15 +566,26 @@ fun PromoPosterDialog(
                             if (isExporting) return@OutlinedButton
                             isExporting = true
                             scope.launch {
+                                val cachedBmp = previewBitmap?.takeIf {
+                                    lastRenderedKey == (renderConfig to readyProducts.size)
+                                }
                                 val result = withContext(Dispatchers.IO) {
-                                    val bmp = PromoPosterGenerator.generatePosterBitmap(context, shopProfile, readyProducts, renderConfig)
+                                    val bmp = cachedBmp ?: PromoPosterGenerator.generatePosterBitmap(context, shopProfile, readyProducts, renderConfig)
                                     PromoPosterGenerator.savePosterToGallery(context, bmp)
                                 }
                                 isExporting = false
                                 if (result.isSuccess) {
-                                    Toast.makeText(context, "Poster disimpan ke Galeri (Pictures/Lapak Kita)!", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(
+                                        context,
+                                        "Poster ${selectedRatio.label} disimpan ke Galeri (Pictures/Lapak Kita)!",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 } else {
-                                    Toast.makeText(context, "Gagal menyimpan gambar: ${result.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(
+                                        context,
+                                        "Gagal menyimpan gambar: ${result.exceptionOrNull()?.message}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             }
                         },
@@ -364,12 +593,12 @@ fun PromoPosterDialog(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(46.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("poster_save_gallery_button")
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Simpan Gambar", fontWeight = FontWeight.Bold)
+                        Text("Simpan Gambar (${selectedRatio.label})", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -388,13 +617,18 @@ private fun PosterToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clickable { onCheckedChange(!checked) }
             .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+        ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.bodySmall,
@@ -413,418 +647,6 @@ private fun PosterToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange
-        )
-    }
-}
-
-@Composable
-private fun PosterLivePreviewCard(
-    shopProfile: ShopProfile,
-    groupedProducts: List<PosterCategoryGroup>,
-    totalItems: Int,
-    config: PosterRenderConfig
-) {
-    val customBgBitmap = if (config.template == PosterTemplate.CUSTOM_IMAGE && !config.customBgPath.isNullOrBlank()) {
-        rememberLocalBitmap(config.customBgPath, maxDim = 720)
-    } else null
-    val style = remember(config.template, customBgBitmap) {
-        if (customBgBitmap != null) PromoPosterStyles.softEmerald else PromoPosterStyles.resolve(config.template)
-    }
-    val colCount = PromoPosterGenerator.resolveColumnCount(totalItems)
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(style.bgStart), Color(style.bgEnd))
-                )
-            )
-    ) {
-        // Custom Gallery Photo + Dark Scrim OR Subtle Geometric & Culinary Watermark Texture (6%-10% opacity)
-        if (customBgBitmap != null) {
-            Image(
-                bitmap = customBgBitmap.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.matchParentSize()
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xCC0D231B), Color(0xE0091813))
-                        )
-                    )
-            )
-        } else {
-            val patternColor = Color(style.patternColor)
-            val goldAccent = Color(style.accentGoldColor)
-            Canvas(modifier = Modifier.matchParentSize()) {
-                // Subtle diagonal diamond lattice (~6% opacity)
-                val step = 42.dp.toPx()
-                var x = -size.height
-                while (x < size.width + size.height) {
-                    drawLine(
-                        color = patternColor.copy(alpha = 0.06f),
-                        start = Offset(x, 0f),
-                        end = Offset(x + size.height, size.height),
-                        strokeWidth = 1f
-                    )
-                    drawLine(
-                        color = patternColor.copy(alpha = 0.06f),
-                        start = Offset(x + size.height, 0f),
-                        end = Offset(x, size.height),
-                        strokeWidth = 1f
-                    )
-                    x += step
-                }
-                // Subtle golden accent corner rings (~8% opacity)
-                drawCircle(
-                    color = goldAccent.copy(alpha = 0.08f),
-                    radius = 68.dp.toPx(),
-                    center = Offset(size.width - 14.dp.toPx(), 26.dp.toPx()),
-                    style = Stroke(width = 1.5f)
-                )
-                drawCircle(
-                    color = goldAccent.copy(alpha = 0.08f),
-                    radius = 58.dp.toPx(),
-                    center = Offset(18.dp.toPx(), size.height - 32.dp.toPx()),
-                    style = Stroke(width = 1.5f)
-                )
-                // Subtle translucent culinary dome/stall shapes (~8% opacity)
-                val domeSize = 34.dp.toPx()
-                drawArc(
-                    color = patternColor.copy(alpha = 0.08f),
-                    startAngle = 180f,
-                    sweepAngle = 180f,
-                    useCenter = false,
-                    topLeft = Offset(size.width - 54.dp.toPx(), size.height * 0.36f),
-                    size = Size(domeSize, domeSize * 0.72f),
-                    style = Stroke(width = 2f)
-                )
-                drawArc(
-                    color = patternColor.copy(alpha = 0.08f),
-                    startAngle = 0f,
-                    sweepAngle = 180f,
-                    useCenter = false,
-                    topLeft = Offset(16.dp.toPx(), size.height * 0.52f),
-                    size = Size(domeSize, domeSize * 0.72f),
-                    style = Stroke(width = 2f)
-                )
-            }
-        }
-
-        // Subtle inner poster border
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .padding(7.dp)
-                .border(1.dp, Color(style.dividerColor), RoundedCornerShape(12.dp))
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 13.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // === HEADER ===
-            if (config.showLogo) {
-                ShopAvatarBadge(
-                    iconKey = shopProfile.shopIconKey,
-                    logoUri = shopProfile.logoUri,
-                    size = 42.dp,
-                    containerColor = Color(style.accentGoldColor).copy(alpha = 0.16f),
-                    iconTint = Color(style.accentGoldColor),
-                    borderColor = Color(style.accentGoldColor).copy(alpha = 0.7f)
-                )
-                Spacer(Modifier.height(7.dp))
-            }
-
-            if (config.showShopName) {
-                Text(
-                    text = shopProfile.shopName.trim().ifEmpty { "LAPAK KITA" }.uppercase(),
-                    fontSize = 20.sp,
-                    letterSpacing = 1.4.sp,
-                    fontWeight = FontWeight.Black,
-                    color = Color(style.titleColor),
-                    textAlign = TextAlign.Center
-                )
-            }
-
-            Text(
-                text = config.introText.trim().ifEmpty { "Menu Fresh & Ready Stok Hari Ini!" },
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color(style.subtitleColor),
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(Modifier.height(8.dp))
-
-            // "LIST MENU READY STOK" Ribbon Label with Flanking Lines
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(1.dp)
-                        .background(Color(style.accentGoldColor).copy(alpha = 0.42f))
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(style.listLabelBg))
-                        .border(1.dp, Color(style.accentGoldColor).copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        text = "LIST MENU READY STOK",
-                        fontSize = 9.sp,
-                        letterSpacing = 1.1.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color(style.listLabelText)
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(1.dp)
-                        .background(Color(style.accentGoldColor).copy(alpha = 0.42f))
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            // === BORDERLESS MENU LIST BY CATEGORY (NO WHITE CARD, NO SELLER NAME) ===
-            if (groupedProducts.isEmpty()) {
-                Text(
-                    text = "Belum ada produk dengan stok tersedia (> 0).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(style.itemNameColor).copy(alpha = 0.75f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 18.dp)
-                )
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    groupedProducts.forEach { group ->
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            // Soft Yellow/Orange Category Capsule Badge
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                listOf(
-                                                    Color(style.categoryBadgeStart),
-                                                    Color(style.categoryBadgeEnd)
-                                                )
-                                            )
-                                        )
-                                        .padding(horizontal = 9.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = group.categoryName.uppercase(),
-                                        fontSize = 8.5.sp,
-                                        letterSpacing = 0.6.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Color(style.categoryBadgeText)
-                                    )
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(1.dp)
-                                        .background(Color(style.accentGoldColor).copy(alpha = 0.28f))
-                                )
-                            }
-
-                            // Adaptive Grid: 1-col (<=8 items or single-item category), 2-col (9-24), 3-col (>24)
-                            val effectiveCols = if (group.items.size == 1) 1 else colCount
-                            val chunkedRows = remember(group.items, effectiveCols) {
-                                group.items.chunked(effectiveCols)
-                            }
-                            chunkedRows.forEachIndexed { rowIdx, rowItems ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = if (effectiveCols == 1) 2.5.dp else 2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    for (c in 0 until effectiveCols) {
-                                        val item = rowItems.getOrNull(c)
-                                        if (item != null) {
-                                            val number = rowIdx * effectiveCols + c + 1
-                                            PosterCompactMenuCell(
-                                                number = number,
-                                                detail = item,
-                                                style = style,
-                                                showStock = config.showStock,
-                                                colCount = effectiveCols,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        } else {
-                                            Spacer(Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                                if (rowIdx < chunkedRows.lastIndex) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(0.5.dp)
-                                            .background(Color(style.dividerColor).copy(alpha = 0.25f))
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // === INTEGRATED FOOTER (NO WHITE BOX) ===
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.9f)
-                    .height(1.dp)
-                    .background(Color(style.accentGoldColor).copy(alpha = 0.4f))
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = config.outroText.trim().ifEmpty { "Yuk pesan sekarang sebelum kehabisan!" },
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Color(style.footerOutroColor),
-                textAlign = TextAlign.Center
-            )
-            if (config.showContact) {
-                if (shopProfile.whatsappNumber.isNotBlank()) {
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "WA Order: ${shopProfile.whatsappNumber}",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(style.footerContactColor),
-                        textAlign = TextAlign.Center
-                    )
-                }
-                if (shopProfile.address.isNotBlank()) {
-                    Text(
-                        text = shopProfile.address,
-                        fontSize = 9.sp,
-                        lineHeight = 12.sp,
-                        color = Color(style.footerContactColor).copy(alpha = 0.85f),
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PosterCompactMenuCell(
-    number: Int,
-    detail: ProductDetailItem,
-    style: PosterStyleSpec,
-    showStock: Boolean,
-    colCount: Int,
-    modifier: Modifier = Modifier
-) {
-    val fontSize = when (colCount) {
-        1 -> 11.5.sp
-        2 -> 10.sp
-        else -> 8.5.sp
-    }
-    val lineHeight = when (colCount) {
-        1 -> 15.sp
-        2 -> 13.5.sp
-        else -> 11.5.sp
-    }
-    val priceStr = PromoPosterGenerator.formatShortPrice(detail.product.sellingPrice)
-
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top
-    ) {
-        // Hanging-indent number + full wrapped product name (NEVER ellipsized!)
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = if (colCount == 1) 10.dp else 5.dp),
-            verticalAlignment = Alignment.Top
-        ) {
-            Text(
-                text = "$number. ",
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                fontWeight = FontWeight.Bold,
-                color = Color(style.itemNameColor)
-            )
-            Text(
-                text = detail.product.name.trim(),
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                fontWeight = FontWeight.Bold,
-                color = Color(style.itemNameColor),
-                softWrap = true,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        Text(
-            text = buildAnnotatedString {
-                withStyle(
-                    SpanStyle(
-                        color = Color(style.priceColor),
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                ) {
-                    append(priceStr)
-                }
-                if (showStock) {
-                    withStyle(
-                        SpanStyle(
-                            color = Color(style.stockColor),
-                            fontWeight = FontWeight.Medium,
-                            fontSize = when (colCount) {
-                                1 -> 9.5.sp
-                                2 -> 8.5.sp
-                                else -> 7.5.sp
-                            }
-                        )
-                    ) {
-                        append(" (${detail.currentStock})")
-                    }
-                }
-            },
-            fontSize = fontSize,
-            lineHeight = lineHeight,
-            maxLines = 1
         )
     }
 }

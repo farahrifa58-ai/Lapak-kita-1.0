@@ -18,6 +18,18 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.ceil
 
+enum class PosterAspectRatio(
+    val label: String,
+    val subtitle: String,
+    val widthPx: Int,
+    val heightPx: Int,
+    val ratioFloat: Float
+) {
+    SQUARE_1_1("1:1", "Feed / Kotak", 1080, 1080, 1f),
+    PORTRAIT_4_5("4:5", "Postingan IG", 1080, 1350, 4f / 5f),
+    STORY_9_16("9:16", "Story / WA", 1080, 1920, 9f / 16f)
+}
+
 data class PosterRenderConfig(
     val template: String,
     val introText: String,
@@ -26,6 +38,8 @@ data class PosterRenderConfig(
     val showShopName: Boolean,
     val showContact: Boolean,
     val showStock: Boolean = false,
+    val showPrice: Boolean = true,
+    val aspectRatio: PosterAspectRatio = PosterAspectRatio.PORTRAIT_4_5,
     val customBgPath: String?
 )
 
@@ -189,9 +203,16 @@ object PromoPosterGenerator {
         }
     }
 
-    fun resolveColumnCount(totalItems: Int): Int = when {
+    fun resolveColumnCount(
+        totalItems: Int,
+        aspectRatio: PosterAspectRatio = PosterAspectRatio.PORTRAIT_4_5,
+        showPrice: Boolean = true
+    ): Int = when {
         totalItems <= 8 -> 1
-        totalItems <= 24 -> 2
+        totalItems <= 24 -> {
+            if (aspectRatio == PosterAspectRatio.SQUARE_1_1 && totalItems >= 18) 3 else 2
+        }
+        aspectRatio == PosterAspectRatio.SQUARE_1_1 && (totalItems >= 45 || (!showPrice && totalItems >= 36)) -> 4
         else -> 3
     }
 
@@ -259,82 +280,102 @@ object PromoPosterGenerator {
     ): Bitmap {
         val items = readyProducts.filter { it.currentStock > 0 && it.product.isActive }
         val groups = groupReadyProductsByCategory(items)
-        val colCount = resolveColumnCount(items.size)
+        val colCount = resolveColumnCount(items.size, config.aspectRatio, config.showPrice)
 
         val customBgBitmap = if (config.template == PosterTemplate.CUSTOM_IMAGE && !config.customBgPath.isNullOrBlank()) {
             loadLocalBitmap(context, config.customBgPath, maxDim = 1280)
         } else null
         val style = if (customBgBitmap != null) PromoPosterStyles.softEmerald else PromoPosterStyles.resolve(config.template)
 
-        val width = 1080
+        val width = config.aspectRatio.widthPx
+        val height = config.aspectRatio.heightPx
         val padX = when (colCount) {
             1 -> 58f
             2 -> 46f
-            else -> 34f
+            3 -> 34f
+            else -> 28f
         }
-        val padTop = 44f
-        val padBottom = 42f
+        val padTop = when {
+            config.aspectRatio == PosterAspectRatio.SQUARE_1_1 && items.size > 35 -> 30f
+            config.aspectRatio == PosterAspectRatio.STORY_9_16 -> 58f
+            else -> 44f
+        }
+        val padBottom = when {
+            config.aspectRatio == PosterAspectRatio.SQUARE_1_1 && items.size > 35 -> 28f
+            config.aspectRatio == PosterAspectRatio.STORY_9_16 -> 54f
+            else -> 42f
+        }
 
-        // Adaptive density tier so short menus look airy & editorial while 70-120 items still fit cleanly
+        // Adaptive density tier so short menus look airy & editorial while 60-120 items fit cleanly inside the chosen ratio
         val densityTier = when {
             colCount == 1 -> 0
             colCount == 2 -> 1
-            items.size <= 55 -> 2
+            colCount >= 4 -> 4
+            items.size <= 50 && config.aspectRatio != PosterAspectRatio.SQUARE_1_1 -> 2
             else -> 3
         }
         val itemTextSize = when (densityTier) {
             0 -> 28f
             1 -> 23.5f
             2 -> 19.5f
-            else -> 17.5f
+            3 -> 17.5f
+            else -> 15.5f
         }
         val priceTextSize = when (densityTier) {
             0 -> 28f
             1 -> 23f
             2 -> 19f
-            else -> 17f
+            3 -> 17f
+            else -> 15f
         }
         val stockTextSize = when (densityTier) {
             0 -> 21f
             1 -> 18f
             2 -> 15f
-            else -> 13.5f
+            3 -> 13.5f
+            else -> 12f
         }
         val lineHeight = when (densityTier) {
             0 -> 37f
             1 -> 31f
             2 -> 25.5f
-            else -> 22.5f
+            3 -> 22.5f
+            else -> 20f
         }
         val minRowHeight = when (densityTier) {
             0 -> 58f
             1 -> 48f
             2 -> 40f
-            else -> 35f
+            3 -> 34f
+            else -> 30f
         }
         val rowVerticalPadding = when (densityTier) {
             0 -> 20f
             1 -> 16f
             2 -> 13f
-            else -> 11f
+            3 -> 10.5f
+            else -> 8.5f
         }
         val catBadgeHeight = when (densityTier) {
             0 -> 46f
             1 -> 44f
             2 -> 38f
-            else -> 34f
+            3 -> 34f
+            else -> 30f
         }
         val catSpacingTop = when (densityTier) {
             0 -> 28f
             1 -> 24f
             2 -> 18f
-            else -> 14f
+            3 -> 13f
+            else -> 11f
         }
         val catSpacingBelowBadge = when (densityTier) {
             0 -> 16f
             1 -> 14f
             2 -> 10f
-            else -> 8f
+            3 -> 7.5f
+            else -> 6f
         }
 
         val contentLeft = padX
@@ -424,7 +465,8 @@ object PromoPosterGenerator {
             val groupColGap = when (effectiveCols) {
                 1 -> 0f
                 2 -> 34f
-                else -> 22f
+                3 -> 22f
+                else -> 16f
             }
             val groupColWidth = (contentWidth - groupColGap * (effectiveCols - 1)) / effectiveCols
             val rowCount = ceil(group.items.size.toDouble() / effectiveCols).toInt()
@@ -441,15 +483,24 @@ object PromoPosterGenerator {
                     val cellLeft = contentLeft + c * (groupColWidth + groupColGap)
                     val cellRight = cellLeft + groupColWidth
 
-                    val priceStr = formatShortPrice(detail.product.sellingPrice)
-                    val stockStr = if (config.showStock) " (${detail.currentStock})" else ""
+                    val priceStr = if (config.showPrice) formatShortPrice(detail.product.sellingPrice) else ""
+                    val stockStr = when {
+                        config.showStock && config.showPrice -> " (${detail.currentStock})"
+                        config.showStock -> "(${detail.currentStock})"
+                        else -> ""
+                    }
                     val stockW = if (config.showStock) stockPaint.measureText(stockStr) else 0f
-                    val priceW = pricePaint.measureText(priceStr)
+                    val priceW = if (config.showPrice) pricePaint.measureText(priceStr) else 0f
                     val numberPrefix = "${itemIndex + 1}. "
                     val numberW = namePaint.measureText(numberPrefix)
 
-                    val rightReserve = priceW + stockW + (if (effectiveCols == 1) 24f else 14f)
-                    val maxNameWidth = (groupColWidth - numberW - rightReserve - 4f).coerceAtLeast(80f)
+                    val hasRightValue = config.showPrice || config.showStock
+                    val rightReserve = if (hasRightValue) {
+                        priceW + stockW + (if (effectiveCols == 1) 24f else 12f)
+                    } else {
+                        6f
+                    }
+                    val maxNameWidth = (groupColWidth - numberW - rightReserve - 4f).coerceAtLeast(70f)
                     val wrappedLines = wrapTextLines(detail.product.name.trim(), namePaint, maxNameWidth)
                     if (wrappedLines.size > maxLinesInRow) {
                         maxLinesInRow = wrappedLines.size
@@ -513,8 +564,14 @@ object PromoPosterGenerator {
             addressLineCount = addressLines.size
         )
 
-        val rawHeight = (padTop + headerHeight + menuHeight + footerHeight + padBottom).toInt()
-        val height = rawHeight.coerceAtLeast(1350)
+        val rawContentHeight = headerHeight + menuHeight + footerHeight
+        val availableHeight = (height - padTop - padBottom).coerceAtLeast(200f)
+        val contentScale = if (rawContentHeight > availableHeight) {
+            (availableHeight / rawContentHeight).coerceIn(0.42f, 1f)
+        } else {
+            1f
+        }
+        val extraUnscaledHeight = (availableHeight - rawContentHeight).coerceAtLeast(0f)
 
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -567,8 +624,12 @@ object PromoPosterGenerator {
         )
 
         val centerX = width / 2f
-        val extraSpace = (height - rawHeight).coerceAtLeast(0).toFloat()
-        var cursorY = padTop + (extraSpace * 0.28f)
+        val scaledContentHeight = rawContentHeight * contentScale
+        val contentStartY = padTop + ((availableHeight - scaledContentHeight) * 0.42f).coerceAtLeast(0f)
+        val contentSaveCount = canvas.save()
+        canvas.translate(centerX * (1f - contentScale), contentStartY)
+        canvas.scale(contentScale, contentScale)
+        var cursorY = 0f
 
         // 2. Poster Header (Golden Logo + Bold White Title + Golden Subtitle + "LIST MENU READY STOK")
         if (config.showLogo) {
@@ -758,8 +819,8 @@ object PromoPosterGenerator {
                     val firstLineBaselineY = rowTop + (rowVerticalPadding * 0.45f) + ascentOffset
 
                     row.cells.forEach { cell ->
-                        // Right-aligned price (+ optional small stock count "(14)") anchored to line 1
-                        if (config.showStock) {
+                        // Right-aligned price and/or small stock count anchored to line 1
+                        if (config.showPrice && config.showStock) {
                             canvas.drawText(cell.stockStr, cell.cellRight - 2f, firstLineBaselineY, stockPaint)
                             canvas.drawText(
                                 cell.priceStr,
@@ -767,8 +828,10 @@ object PromoPosterGenerator {
                                 firstLineBaselineY,
                                 pricePaint
                             )
-                        } else {
+                        } else if (config.showPrice) {
                             canvas.drawText(cell.priceStr, cell.cellRight - 2f, firstLineBaselineY, pricePaint)
+                        } else if (config.showStock) {
+                            canvas.drawText(cell.stockStr, cell.cellRight - 2f, firstLineBaselineY, stockPaint)
                         }
 
                         // Number prefix on line 1, product name wrapped cleanly with hanging indent!
@@ -784,12 +847,12 @@ object PromoPosterGenerator {
                         }
 
                         // Elegant subtle dotted leader for spacious 1-column single-line rows
-                        if (group.effectiveColCount == 1 && cell.nameLines.size == 1) {
+                        if (group.effectiveColCount == 1 && cell.nameLines.size == 1 && (config.showPrice || config.showStock)) {
                             val nameEndX = textStartX + namePaint.measureText(cell.nameLines.first()) + 14f
-                            val priceStartX = cell.cellRight - 2f - cell.stockWidth - cell.priceWidth - 14f
-                            if (priceStartX - nameEndX > 28f) {
+                            val rightEndX = cell.cellRight - 2f - cell.stockWidth - cell.priceWidth - 14f
+                            if (rightEndX - nameEndX > 28f) {
                                 val dotY = firstLineBaselineY - 4f
-                                canvas.drawLine(nameEndX, dotY, priceStartX, dotY, dotLeaderPaint)
+                                canvas.drawLine(nameEndX, dotY, rightEndX, dotY, dotLeaderPaint)
                             }
                         }
                     }
@@ -811,7 +874,7 @@ object PromoPosterGenerator {
         }
 
         // 4. Footer Integrated Directly on Background
-        val footerTopY = (height - padBottom - footerHeight + 14f).coerceAtLeast(cursorY + 26f)
+        val footerTopY = cursorY + 24f + (extraUnscaledHeight * 0.18f)
         val footerLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = style.accentGoldColor
             alpha = 90
@@ -838,6 +901,7 @@ object PromoPosterGenerator {
             }
         }
 
+        canvas.restoreToCount(contentSaveCount)
         return bitmap
     }
 
