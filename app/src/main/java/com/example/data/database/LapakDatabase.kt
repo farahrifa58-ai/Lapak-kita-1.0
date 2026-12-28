@@ -26,7 +26,7 @@ import com.example.data.model.*
         DailyClosingArchive::class,
         ProcessedWebDelivery::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -145,6 +145,17 @@ abstract class LapakDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sellers ADD COLUMN bankName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sellers ADD COLUMN bankAccountNumber TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sellers ADD COLUMN bankAccountHolder TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sellers ADD COLUMN ewalletType TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sellers ADD COLUMN ewalletNumber TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sellers ADD COLUMN ewalletHolder TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun sanitizeUidForStorage(uid: String): String {
             val cleaned = uid.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(64)
             require(cleaned.isNotBlank()) { "UID akun wajib diisi untuk penyimpanan lokal terisolasi." }
@@ -181,7 +192,8 @@ abstract class LapakDatabase : RoomDatabase() {
                             MIGRATION_4_5,
                             MIGRATION_5_6,
                             MIGRATION_6_7,
-                            MIGRATION_7_8
+                            MIGRATION_7_8,
+                            MIGRATION_8_9
                         )
                         .fallbackToDestructiveMigration()
                         .build()

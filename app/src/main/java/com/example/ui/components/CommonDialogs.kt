@@ -38,6 +38,10 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 import com.example.util.ReceiptPrinter
+import com.example.util.SellerPaymentReceiptImageGenerator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // 1. NOTA PELANGGAN (STRICT PRIVACY: NO SELLER NAME APPEARS ANYWHERE!)
 @Composable
@@ -300,6 +304,11 @@ fun SellerPaymentReceiptDialog(
         else -> "TOTAL HAK PENJUALAN"
     }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showShareOptionsDialog by remember { mutableStateOf(false) }
+    var isExportingImage by remember { mutableStateOf(false) }
+
     val receiptText = remember(payment, seller, shopProfile, remainingBalance, soldItems, periodLabel) {
         ReceiptPrinter.formatSellerPayoutReceiptText(
             payment = payment,
@@ -308,6 +317,246 @@ fun SellerPaymentReceiptDialog(
             remainingBalance = remainingBalance,
             soldItems = soldItems,
             periodLabel = periodLabel
+        )
+    }
+
+    if (showShareOptionsDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isExportingImage) showShareOptionsDialog = false },
+            title = {
+                Text(
+                    text = "Bagikan & Unduh Struk",
+                    fontWeight = FontWeight.Bold,
+                    color = EmeraldPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isExportingImage) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Menyiapkan gambar struk...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+
+                    // 1. Download PNG Image to Gallery
+                    Surface(
+                        onClick = {
+                            if (isExportingImage) return@Surface
+                            isExportingImage = true
+                            scope.launch {
+                                val result = withContext(Dispatchers.Default) {
+                                    val bmp = SellerPaymentReceiptImageGenerator.generateReceiptBitmap(
+                                        payment = payment,
+                                        seller = seller,
+                                        remainingBalance = remainingBalance,
+                                        shopProfile = shopProfile,
+                                        soldItems = soldItems,
+                                        periodLabel = periodLabel
+                                    )
+                                    val saveRes = SellerPaymentReceiptImageGenerator.saveReceiptImageToGallery(
+                                        context = context,
+                                        bitmap = bmp,
+                                        paymentId = payment.id
+                                    )
+                                    bmp.recycle()
+                                    saveRes
+                                }
+                                isExportingImage = false
+                                showShareOptionsDialog = false
+                                result.onSuccess { fileName ->
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Gambar struk tersimpan di Galeri ($fileName)",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }.onFailure { err ->
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Gagal menyimpan gambar: ${err.message}",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = EmeraldContainer.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("receipt_download_image_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, tint = EmeraldDark, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Download Gambar Struk", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = EmeraldDark)
+                                Text("Simpan PNG ke Galeri HP", style = MaterialTheme.typography.labelSmall, color = EmeraldDark.copy(alpha = 0.8f))
+                            }
+                        }
+                    }
+
+                    // 2. Share PNG Image to WhatsApp
+                    Surface(
+                        onClick = {
+                            if (isExportingImage) return@Surface
+                            isExportingImage = true
+                            scope.launch {
+                                val err = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = SellerPaymentReceiptImageGenerator.generateReceiptBitmap(
+                                            payment = payment,
+                                            seller = seller,
+                                            remainingBalance = remainingBalance,
+                                            shopProfile = shopProfile,
+                                            soldItems = soldItems,
+                                            periodLabel = periodLabel
+                                        )
+                                        SellerPaymentReceiptImageGenerator.shareReceiptImage(
+                                            context = context,
+                                            bitmap = bmp,
+                                            paymentId = payment.id,
+                                            caption = "Bukti Pembayaran Hak Penyetor - ${seller.name}",
+                                            targetPackage = "com.whatsapp"
+                                        )
+                                        bmp.recycle()
+                                    }.exceptionOrNull()
+                                }
+                                isExportingImage = false
+                                showShareOptionsDialog = false
+                                if (err != null) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Gagal membagikan gambar: ${err.message}",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("receipt_share_image_wa_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Kirim Gambar ke WhatsApp", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text("Kirim struk versi gambar PNG", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+
+                    // 3. Share PNG Image to Other Apps
+                    Surface(
+                        onClick = {
+                            if (isExportingImage) return@Surface
+                            isExportingImage = true
+                            scope.launch {
+                                val err = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = SellerPaymentReceiptImageGenerator.generateReceiptBitmap(
+                                            payment = payment,
+                                            seller = seller,
+                                            remainingBalance = remainingBalance,
+                                            shopProfile = shopProfile,
+                                            soldItems = soldItems,
+                                            periodLabel = periodLabel
+                                        )
+                                        SellerPaymentReceiptImageGenerator.shareReceiptImage(
+                                            context = context,
+                                            bitmap = bmp,
+                                            paymentId = payment.id,
+                                            caption = "Bukti Pembayaran Hak Penyetor - ${seller.name}",
+                                            targetPackage = null
+                                        )
+                                        bmp.recycle()
+                                    }.exceptionOrNull()
+                                }
+                                isExportingImage = false
+                                showShareOptionsDialog = false
+                                if (err != null) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Gagal membagikan gambar: ${err.message}",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("receipt_share_image_other_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Bagikan Gambar ke App Lain", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text("Telegram, Email, Drive, dll", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+
+                    // 4. Share Text to Other Apps
+                    Surface(
+                        onClick = {
+                            showShareOptionsDialog = false
+                            onShareGeneral(receiptText)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("receipt_share_text_other_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Description, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Bagikan Teks Struk", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text("Format teks biasa ke aplikasi lain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { showShareOptionsDialog = false },
+                    enabled = !isExportingImage
+                ) {
+                    Text("Tutup")
+                }
+            }
         )
     }
 
@@ -570,29 +819,35 @@ fun SellerPaymentReceiptDialog(
 
                 Spacer(Modifier.height(16.dp))
 
-                // Action buttons: Print Struk, Bagikan ke WhatsApp, Aplikasi Lain, Salin
+                // Action buttons: Print Struk, Share WA, Aplikasi Lain (includes Download Image), Salin
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onPrint,
-                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary)
                     ) {
                         Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Print Struk")
+                        Text("Print Struk", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
 
                     Button(
                         onClick = { onShareWhatsApp(receiptText) },
-                        modifier = Modifier.weight(1.2f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldDark)
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Share Struk WA")
+                        Text("Share WA", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -603,18 +858,27 @@ fun SellerPaymentReceiptDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { onShareGeneral(receiptText) },
-                        modifier = Modifier.weight(1f)
+                        onClick = { showShareOptionsDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("receipt_other_apps_btn")
                     ) {
-                        Text("Aplikasi Lain", maxLines = 1)
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Aplikasi Lain", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = { onCopy(receiptText) },
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .defaultMinSize(minHeight = 48.dp)
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Salin", maxLines = 1)
+                        Text("Salin", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -1203,12 +1467,16 @@ fun SellerPaymentDialog(
     onScopeChange: (com.example.data.model.SellerPayoutScope) -> Unit = {},
     onSpecificDateSelected: (Long) -> Unit = {},
     onConfirm: (Double, String, String, com.example.data.model.SellerPayoutScope, Long?) -> Unit,
+    onSavePaymentAccount: ((String, String, String, String, String, String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val activeSoldItems = payoutPreview?.soldItems ?: soldItems
     val activeScopeTotal = payoutPreview?.totalRightsForScope
         ?: if (activeSoldItems.isNotEmpty()) activeSoldItems.sumOf { it.totalSellerShare } else sellerDetail.remainingBalance
 
+    var currentSeller by remember(sellerDetail.seller.id, sellerDetail.seller) {
+        mutableStateOf(sellerDetail.seller)
+    }
     var amountText by remember(sellerDetail.seller.id, selectedScope, selectedDateMillis, activeScopeTotal) {
         mutableStateOf(activeScopeTotal.toLong().toString())
     }
@@ -1216,6 +1484,7 @@ fun SellerPaymentDialog(
     var notes by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
+    var showPaymentAccountEditor by remember { mutableStateOf(false) }
 
     val selectedDateDisplay = remember(selectedDateMillis, payoutPreview) {
         if (selectedScope == SellerPayoutScope.SPECIFIC_DATE && selectedDateMillis != null) {
@@ -1269,6 +1538,33 @@ fun SellerPaymentDialog(
         ) {
             DatePicker(state = datePickerState)
         }
+    }
+
+    if (showPaymentAccountEditor) {
+        SellerPaymentAccountEditorDialog(
+            seller = currentSeller,
+            onSave = { bankName, bankNumber, bankHolder, ewalletType, ewalletNumber, ewalletHolder ->
+                val updated = currentSeller.copy(
+                    bankName = bankName,
+                    bankAccountNumber = bankNumber,
+                    bankAccountHolder = bankHolder,
+                    ewalletType = ewalletType,
+                    ewalletNumber = ewalletNumber,
+                    ewalletHolder = ewalletHolder
+                )
+                currentSeller = updated
+                onSavePaymentAccount?.invoke(
+                    bankName,
+                    bankNumber,
+                    bankHolder,
+                    ewalletType,
+                    ewalletNumber,
+                    ewalletHolder
+                )
+                showPaymentAccountEditor = false
+            },
+            onDismiss = { showPaymentAccountEditor = false }
+        )
     }
 
     AlertDialog(
@@ -1541,14 +1837,65 @@ fun SellerPaymentDialog(
 
                 Spacer(Modifier.height(10.dp))
                 Text("Metode Pembayaran:", style = MaterialTheme.typography.labelSmall)
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    listOf("Tunai", "Transfer Bank").forEach { m ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 12.dp)) {
-                            RadioButton(selected = method == m, onClick = { method = m })
-                            Text(m, style = MaterialTheme.typography.bodySmall, modifier = Modifier.clickable { method = m })
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        Triple("Tunai", "Tunai", "payout_method_tunai"),
+                        Triple("Transfer Bank", "Transfer", "payout_method_transfer"),
+                        Triple("E-Wallet", "E-Wallet", "payout_method_ewallet")
+                    ).forEach { (value, displayLabel, tag) ->
+                        val selected = method == value
+                        Surface(
+                            onClick = { method = value },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) EmeraldContainer else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) EmeraldPrimary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag(tag)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = EmeraldDark,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                }
+                                Text(
+                                    text = displayLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) EmeraldDark else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
+
+                Spacer(Modifier.height(8.dp))
+                SellerPaymentAccountCopyCard(
+                    seller = currentSeller,
+                    activeMethod = method,
+                    onEditClick = { showPaymentAccountEditor = true }
+                )
 
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
@@ -1587,10 +1934,21 @@ fun SellerPaymentDialog(
                     if (amt <= 0) {
                         error = "Masukkan jumlah pembayaran yang valid"
                     } else {
+                        val resolvedMethod = when (method) {
+                            "Transfer Bank" -> {
+                                val bank = currentSeller.bankName.trim()
+                                if (bank.isNotEmpty()) "Transfer $bank".take(40) else "Transfer Bank"
+                            }
+                            "E-Wallet" -> {
+                                val wallet = currentSeller.ewalletType.trim()
+                                if (wallet.isNotEmpty()) "E-Wallet ($wallet)".take(40) else "E-Wallet"
+                            }
+                            else -> "Tunai"
+                        }
                         onConfirm(
                             amt,
                             notes,
-                            method,
+                            resolvedMethod,
                             selectedScope,
                             if (selectedScope == SellerPayoutScope.SPECIFIC_DATE) selectedDateMillis else null
                         )
@@ -2203,6 +2561,13 @@ fun EditSellerDialog(
             }
         )
     }
+    var bankName by remember(seller.id, seller.bankName) { mutableStateOf(seller.bankName) }
+    var bankAccountNumber by remember(seller.id, seller.bankAccountNumber) { mutableStateOf(seller.bankAccountNumber) }
+    var bankAccountHolder by remember(seller.id, seller.bankAccountHolder) { mutableStateOf(seller.bankAccountHolder) }
+    var ewalletType by remember(seller.id, seller.ewalletType) { mutableStateOf(seller.ewalletType) }
+    var ewalletNumber by remember(seller.id, seller.ewalletNumber) { mutableStateOf(seller.ewalletNumber) }
+    var ewalletHolder by remember(seller.id, seller.ewalletHolder) { mutableStateOf(seller.ewalletHolder) }
+    var showPaymentFields by remember(seller.id) { mutableStateOf(seller.hasAnyPaymentAccount()) }
     var error by remember(seller.id) { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -2293,6 +2658,58 @@ fun EditSellerDialog(
                     )
                 }
 
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { showPaymentFields = !showPaymentFields },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Rekening Bank & E-Wallet",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (bankAccountNumber.isNotBlank() || ewalletNumber.isNotBlank()) {
+                                "Tersimpan — ketuk untuk ${if (showPaymentFields) "sembunyikan" else "ubah"}"
+                            } else {
+                                "Opsional: simpan agar tinggal salin saat bayar"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showPaymentFields) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (showPaymentFields) "Sembunyikan rekening dan e-wallet" else "Tampilkan rekening dan e-wallet"
+                    )
+                }
+
+                if (showPaymentFields) {
+                    Spacer(Modifier.height(8.dp))
+                    SellerPaymentAccountFormFields(
+                        bankName = bankName,
+                        onBankNameChange = { bankName = it },
+                        bankAccountNumber = bankAccountNumber,
+                        onBankAccountNumberChange = { bankAccountNumber = it },
+                        bankAccountHolder = bankAccountHolder,
+                        onBankAccountHolderChange = { bankAccountHolder = it },
+                        ewalletType = ewalletType,
+                        onEwalletTypeChange = { ewalletType = it },
+                        ewalletNumber = ewalletNumber,
+                        onEwalletNumberChange = { ewalletNumber = it },
+                        ewalletHolder = ewalletHolder,
+                        onEwalletHolderChange = { ewalletHolder = it }
+                    )
+                }
+
                 if (error != null) {
                     Spacer(Modifier.height(6.dp))
                     Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
@@ -2317,7 +2734,13 @@ fun EditSellerDialog(
                                 address = address.trim(),
                                 notes = notes.trim(),
                                 customAdminFeeType = if (useCustomFee) customFeeType else null,
-                                customAdminFeeValue = if (useCustomFee) parsedFee else null
+                                customAdminFeeValue = if (useCustomFee) parsedFee else null,
+                                bankName = bankName.trim(),
+                                bankAccountNumber = bankAccountNumber.trim(),
+                                bankAccountHolder = bankAccountHolder.trim(),
+                                ewalletType = if (ewalletNumber.isNotBlank() && ewalletType.isBlank()) "DANA" else ewalletType.trim(),
+                                ewalletNumber = ewalletNumber.trim(),
+                                ewalletHolder = ewalletHolder.trim()
                             )
                         )
                     }

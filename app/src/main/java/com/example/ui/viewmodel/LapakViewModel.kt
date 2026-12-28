@@ -1339,6 +1339,30 @@ class LapakViewModel(
         }
     }
 
+    fun updateSellerPaymentAccount(
+        sellerId: Long,
+        bankName: String,
+        bankAccountNumber: String,
+        bankAccountHolder: String,
+        ewalletType: String,
+        ewalletNumber: String,
+        ewalletHolder: String,
+        onDone: (Seller?) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val updated = repository.updateSellerPaymentAccount(
+                sellerId = sellerId,
+                bankName = bankName,
+                bankAccountNumber = bankAccountNumber,
+                bankAccountHolder = bankAccountHolder,
+                ewalletType = ewalletType,
+                ewalletNumber = ewalletNumber,
+                ewalletHolder = ewalletHolder
+            )
+            onDone(updated)
+        }
+    }
+
     fun deleteSeller(seller: Seller, onDone: () -> Unit) {
         viewModelScope.launch {
             repository.deleteSeller(seller)
@@ -1632,6 +1656,14 @@ class LapakViewModel(
         emptyList()
     )
 
+    val allSellerPayments: StateFlow<List<SellerPayment>> = _sessionActive.flatMapLatest { active ->
+        if (!active) flowOf(emptyList()) else repository.allPayments
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
     fun getTransactionItems(trxId: Long): Flow<List<TransactionItem>> = repository.getItemsForTransaction(trxId)
 
     fun cancelTransaction(trxId: Long, reason: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
@@ -1831,6 +1863,31 @@ class LapakViewModel(
                     periodLabel = periodLabel
                 )
             }
+        }
+    }
+
+    fun openPaymentReceiptFromHistory(payment: SellerPayment) {
+        viewModelScope.launch {
+            val seller = rawSellers.value.firstOrNull { it.id == payment.sellerId }
+                ?: Seller(
+                    id = payment.sellerId,
+                    name = "Penyetor #${payment.sellerId}",
+                    whatsappNumber = ""
+                )
+            val remainingBalance = sellersWithStats.value
+                .firstOrNull { it.seller.id == payment.sellerId }
+                ?.remainingBalance ?: 0.0
+            val (soldItems, periodLabel) = repository.getSoldItemsForPaymentReceipt(
+                sellerId = payment.sellerId,
+                payment = payment
+            )
+            _lastSellerPaymentReceipt.value = SellerPayoutReceiptState(
+                payment = payment,
+                seller = seller,
+                remainingBalance = remainingBalance,
+                soldItems = soldItems,
+                periodLabel = periodLabel
+            )
         }
     }
 

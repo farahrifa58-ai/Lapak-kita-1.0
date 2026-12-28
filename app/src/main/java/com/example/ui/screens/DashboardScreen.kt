@@ -751,6 +751,22 @@ fun DashboardScreen(
                     ).show()
                 }
             },
+            onSavePaymentAccount = { bankName, bankNumber, bankHolder, ewalletType, ewalletNumber, ewalletHolder ->
+                viewModel.updateSellerPaymentAccount(
+                    sellerId = sellerDetail.seller.id,
+                    bankName = bankName,
+                    bankAccountNumber = bankNumber,
+                    bankAccountHolder = bankHolder,
+                    ewalletType = ewalletType,
+                    ewalletNumber = ewalletNumber,
+                    ewalletHolder = ewalletHolder
+                ) { updated ->
+                    if (updated != null) {
+                        paymentTargetSeller = sellerDetail.copy(seller = updated)
+                        Toast.makeText(context, "Rekening & e-wallet disimpan!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
             onDismiss = { paymentTargetSeller = null }
         )
     }

@@ -59,6 +59,7 @@ fun SellersScreen(
     val isOwner by viewModel.isOwner.collectAsState()
     val sellerPeriodFilter by viewModel.sellerPeriodFilter.collectAsState()
     val sellerPeriodReport by viewModel.sellerPeriodReport.collectAsState()
+    val allSellerPayments by viewModel.allSellerPayments.collectAsState()
     val scope = rememberCoroutineScope()
 
     var searchQuery by remember { mutableStateOf("") }
@@ -86,6 +87,8 @@ fun SellersScreen(
     var isExportingSellerReport by remember { mutableStateOf(false) }
     var lastSavedReportFile by remember { mutableStateOf<SellerReportExporter.SavedReportFile?>(null) }
     var supplierSalesListTargetSeller by remember { mutableStateOf<Seller?>(null) }
+    var showPayoutHistoryDialog by remember { mutableStateOf(false) }
+    var payoutHistoryInitialSellerId by remember { mutableStateOf<Long?>(null) }
 
     val productsBySellerId = remember(allProductsWithDetails) {
         allProductsWithDetails.groupBy { it.product.sellerId }
@@ -319,52 +322,79 @@ fun SellersScreen(
                         }
                     }
 
-                    // Export Seller Report (PDF / Excel) Action Button
-                    FilledTonalButton(
-                        onClick = {
-                            exportTargetSellerId = null
-                            lastSavedReportFile = null
-                            showSellerExportDialog = true
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("btn_export_seller_report")
+                    // Action Row: Riwayat Pembayaran & Ekspor Laporan (PDF / Excel)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.PictureAsPdf,
-                            contentDescription = "Ekspor Laporan Penyetor",
-                            modifier = Modifier.size(19.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        if (isOwner) {
+                            FilledTonalButton(
+                                onClick = {
+                                    payoutHistoryInitialSellerId = null
+                                    showPayoutHistoryDialog = true
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                ),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_seller_payout_history")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = "Riwayat Pembayaran Penyetor",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Riwayat Bayar",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                exportTargetSellerId = null
+                                lastSavedReportFile = null
+                                showSellerExportDialog = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_export_seller_report")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PictureAsPdf,
+                                contentDescription = "Ekspor Laporan Penyetor",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Ekspor Laporan Penyetor (PDF / Excel)",
+                                text = "Ekspor Laporan",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Periode: ${sellerPeriodReport.periodLabel}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                                maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Icon(
-                            imageVector = Icons.Default.FileDownload,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
                     }
                 }
             }
@@ -459,6 +489,10 @@ fun SellersScreen(
                         },
                         onOpenSalesList = {
                             supplierSalesListTargetSeller = item.seller
+                        },
+                        onOpenPayoutHistory = {
+                            payoutHistoryInitialSellerId = item.seller.id
+                            showPayoutHistoryDialog = true
                         }
                     )
                 }
@@ -716,6 +750,22 @@ fun SellersScreen(
                 ) {
                     paymentTargetSellerDetail = null
                     Toast.makeText(context, "Setoran ${LapakViewModel.formatRupiah(amount)} berhasil dicatat!", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSavePaymentAccount = { bankName, bankNumber, bankHolder, ewalletType, ewalletNumber, ewalletHolder ->
+                viewModel.updateSellerPaymentAccount(
+                    sellerId = sellerDetail.seller.id,
+                    bankName = bankName,
+                    bankAccountNumber = bankNumber,
+                    bankAccountHolder = bankHolder,
+                    ewalletType = ewalletType,
+                    ewalletNumber = ewalletNumber,
+                    ewalletHolder = ewalletHolder
+                ) { updated ->
+                    if (updated != null) {
+                        paymentTargetSellerDetail = sellerDetail.copy(seller = updated)
+                        Toast.makeText(context, "Rekening & e-wallet disimpan!", Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
             onDismiss = { paymentTargetSellerDetail = null }
@@ -1055,6 +1105,19 @@ fun SellersScreen(
             }
         )
     }
+
+    if (showPayoutHistoryDialog) {
+        SellerPayoutHistoryDialog(
+            payments = allSellerPayments,
+            sellers = rawSellers,
+            initialSellerId = payoutHistoryInitialSellerId,
+            onSelectPayment = { payment ->
+                showPayoutHistoryDialog = false
+                viewModel.openPaymentReceiptFromHistory(payment)
+            },
+            onDismiss = { showPayoutHistoryDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1083,7 +1146,8 @@ fun SellerCard(
     onViewSaleHistory: (ProductDetailItem) -> Unit = {},
     onCorrectSoldCount: (ProductDetailItem) -> Unit = {},
     onExportSellerReport: () -> Unit = {},
-    onOpenSalesList: () -> Unit = {}
+    onOpenSalesList: () -> Unit = {},
+    onOpenPayoutHistory: () -> Unit = {}
 ) {
     val lapakColors = LocalLapakColors.current
     var isExpandedInline by remember { mutableStateOf(false) }
@@ -1188,6 +1252,11 @@ fun SellerCard(
                                     text = { Text("Bukti / Struk Setoran") },
                                     leadingIcon = { Icon(Icons.Default.ReceiptLong, contentDescription = null) },
                                     onClick = { showOverflowMenu = false; onViewReceipt() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Riwayat Pembayaran") },
+                                    leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
+                                    onClick = { showOverflowMenu = false; onOpenPayoutHistory() }
                                 )
                             }
                             DropdownMenuItem(

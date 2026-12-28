@@ -180,8 +180,23 @@ data class Seller(
     val vendorCode: String = "",
     val writeToken: String = "",
     val customAdminFeeType: String? = null, // null = follow global setting, else FIXED / PERCENTAGE
-    val customAdminFeeValue: Double? = null
-)
+    val customAdminFeeValue: Double? = null,
+    val bankName: String = "",
+    val bankAccountNumber: String = "",
+    val bankAccountHolder: String = "",
+    val ewalletType: String = "",
+    val ewalletNumber: String = "",
+    val ewalletHolder: String = ""
+) {
+    fun hasBankInfo(): Boolean = bankAccountNumber.isNotBlank()
+    fun hasEwalletInfo(): Boolean = ewalletNumber.isNotBlank()
+    fun hasAnyPaymentAccount(): Boolean = hasBankInfo() || hasEwalletInfo()
+}
+
+object SellerPaymentPresets {
+    val BANKS = listOf("BCA", "BRI", "Mandiri", "BNI", "BSI", "SeaBank", "Jago", "CIMB")
+    val EWALLETS = listOf("DANA", "GoPay", "OVO", "ShopeePay", "LinkAja")
+}
 
 @Entity(
     tableName = "products",

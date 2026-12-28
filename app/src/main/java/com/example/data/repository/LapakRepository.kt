@@ -724,12 +724,40 @@ class LapakRepository(private val dao: LapakDao) {
                 ?: VendorCodeGenerator.generateVendorCode(),
             writeToken = seller.writeToken.takeIf { VendorCodeGenerator.isValidWriteToken(it) }
                 ?: existing?.writeToken?.takeIf { VendorCodeGenerator.isValidWriteToken(it) }
-                ?: VendorCodeGenerator.generateWriteToken()
+                ?: VendorCodeGenerator.generateWriteToken(),
+            bankName = seller.bankName.trim(),
+            bankAccountNumber = seller.bankAccountNumber.trim(),
+            bankAccountHolder = seller.bankAccountHolder.trim(),
+            ewalletType = seller.ewalletType.trim(),
+            ewalletNumber = seller.ewalletNumber.trim(),
+            ewalletHolder = seller.ewalletHolder.trim()
         )
         dao.updateSeller(safeSeller)
         if (existing == null || existing.name != safeSeller.name) {
             dao.updateSellerNameInTransactionItems(safeSeller.id, safeSeller.name)
         }
+    }
+
+    suspend fun updateSellerPaymentAccount(
+        sellerId: Long,
+        bankName: String,
+        bankAccountNumber: String,
+        bankAccountHolder: String,
+        ewalletType: String,
+        ewalletNumber: String,
+        ewalletHolder: String
+    ): Seller? = withContext(Dispatchers.IO) {
+        val existing = dao.getSellerById(sellerId) ?: return@withContext null
+        val updated = existing.copy(
+            bankName = bankName.trim(),
+            bankAccountNumber = bankAccountNumber.trim(),
+            bankAccountHolder = bankAccountHolder.trim(),
+            ewalletType = ewalletType.trim(),
+            ewalletNumber = ewalletNumber.trim(),
+            ewalletHolder = ewalletHolder.trim()
+        )
+        dao.updateSeller(updated)
+        updated
     }
 
     suspend fun deleteSeller(seller: Seller) = withContext(Dispatchers.IO) {
@@ -2395,6 +2423,12 @@ data class FinancialData(
             o.put("writeToken", s.writeToken)
             o.put("customAdminFeeType", s.customAdminFeeType ?: JSONObject.NULL)
             o.put("customAdminFeeValue", s.customAdminFeeValue ?: JSONObject.NULL)
+            o.put("bankName", s.bankName)
+            o.put("bankAccountNumber", s.bankAccountNumber)
+            o.put("bankAccountHolder", s.bankAccountHolder)
+            o.put("ewalletType", s.ewalletType)
+            o.put("ewalletNumber", s.ewalletNumber)
+            o.put("ewalletHolder", s.ewalletHolder)
             sellersArr.put(o)
         }
         root.put("sellers", sellersArr)
@@ -2579,7 +2613,13 @@ data class FinancialData(
                         writeToken = o.optString("writeToken", "").takeIf { VendorCodeGenerator.isValidWriteToken(it) }
                             ?: VendorCodeGenerator.generateWriteToken(),
                         customAdminFeeType = if (o.isNull("customAdminFeeType")) null else o.optString("customAdminFeeType"),
-                        customAdminFeeValue = if (o.isNull("customAdminFeeValue")) null else o.optDouble("customAdminFeeValue")
+                        customAdminFeeValue = if (o.isNull("customAdminFeeValue")) null else o.optDouble("customAdminFeeValue"),
+                        bankName = o.optString("bankName", ""),
+                        bankAccountNumber = o.optString("bankAccountNumber", ""),
+                        bankAccountHolder = o.optString("bankAccountHolder", ""),
+                        ewalletType = o.optString("ewalletType", ""),
+                        ewalletNumber = o.optString("ewalletNumber", ""),
+                        ewalletHolder = o.optString("ewalletHolder", "")
                     )
                 )
             }
