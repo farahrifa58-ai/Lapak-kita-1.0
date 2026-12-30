@@ -17,6 +17,13 @@ import com.example.data.firebase.VendorSyncRepository
 import com.example.data.model.*
 import com.example.data.repository.*
 import com.example.i18n.AppStrings
+import com.example.util.OwnerNotificationHelper
+import com.example.util.OwnerNotificationPrefs
+import com.example.util.OwnerSaleMonitorService
+import com.example.util.SavedStockTemplate
+import com.example.util.StockTemplateItem
+import com.example.util.StockTemplateStorage
+import com.example.util.SyncDeletionPrefs
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -76,14 +83,18 @@ class LapakViewModel(
     private val licenseStorage: LicenseStorage,
     val currentUserId: String,
     private val currentDeviceId: String = licenseStorage.getDeviceId(),
-    private val initialBusinessName: String? = null
+    private val initialBusinessName: String? = null,
+    private val appContext: Context? = null
 ) : ViewModel() {
 
     private val sessionActiveFlag = AtomicBoolean(true)
     private val cloudHydratedFlag = AtomicBoolean(false)
+    private val realtimeListenersStarted = AtomicBoolean(false)
     private val _sessionActive = MutableStateFlow(true)
     private val _isCloudLoaded = MutableStateFlow(false)
     val isCloudLoaded: StateFlow<Boolean> = _isCloudLoaded.asStateFlow()
+    private val _needsSyncBaselineChoice = MutableStateFlow(false)
+    val needsSyncBaselineChoice: StateFlow<Boolean> = _needsSyncBaselineChoice.asStateFlow()
 
     private val jobsLock = Any()
     private val listenerJobs = mutableListOf<Job>()
@@ -138,7 +149,9 @@ class LapakViewModel(
     fun teardownSessionAndUnsubscribe() {
         sessionActiveFlag.set(false)
         cloudHydratedFlag.set(false)
+        realtimeListenersStarted.set(false)
         _isCloudLoaded.value = false
+        _needsSyncBaselineChoice.value = false
         _sessionActive.value = false
 
         synchronized(jobsLock) {
@@ -150,6 +163,10 @@ class LapakViewModel(
         debouncedBackupJob?.cancel()
         debouncedBackupJob = null
 
+        appContext?.let { ctx ->
+            OwnerNotificationPrefs.clearActiveSession(ctx)
+            OwnerSaleMonitorService.stopService(ctx)
+        }
         processedSubmissionIds.clear()
         _isRecoveringWebStock.value = false
         manualRoleOverride = null
@@ -209,6 +226,10 @@ class LapakViewModel(
     fun switchToCashierMode() {
         manualRoleOverride = false
         _isOwner.value = false
+        appContext?.let { ctx ->
+            OwnerNotificationPrefs.setOwnerMode(ctx, false)
+            OwnerSaleMonitorService.stopService(ctx)
+        }
         if (_currentScreen.value == AppScreen.FINANCIAL_REPORT) {
             _currentScreen.value = AppScreen.DASHBOARD
         }
@@ -221,6 +242,10 @@ class LapakViewModel(
         if (cleanInput == expected) {
             manualRoleOverride = true
             _isOwner.value = true
+            appContext?.let { ctx ->
+                OwnerNotificationPrefs.setOwnerMode(ctx, true)
+                OwnerSaleMonitorService.syncServiceState(ctx)
+            }
             _showRoleSwitchDialog.value = false
             return true
         }
@@ -297,18 +322,16 @@ class LapakViewModel(
 
     fun onNetworkConnectivityChanged(isConnected: Boolean) {
         _isOnline.value = isConnected
-        // Full Offline Mode: only flush queued push-only Firestore backup when online.
-        // Never attach listeners or auto-pull/overwrite local Room data.
         if (isConnected && canWriteToCloud() && _pendingSync.value) {
             flushPendingCloudBackup()
         }
     }
 
     /**
-     * Coalesces rapid local offline edits into a single push-only private Firestore backup
-     * under `users/{uid}/...` when online. Never blocks UI and never pulls/overwrites Room.
+     * Coalesces rapid local edits into a fast real-time push to private Firestore `users/{uid}/...`
+     * so the companion phone (Owner <-> Kasir on 1 email) updates within ~0.5s.
      */
-    private fun scheduleAutoFirestoreBackup(delayMs: Long = 4_000L) {
+    private fun scheduleAutoFirestoreBackup(delayMs: Long = 500L) {
         markPendingCloudSync()
         if (!canWriteToCloud() || !_isOnline.value) return
         debouncedBackupJob?.cancel()
@@ -352,6 +375,30 @@ class LapakViewModel(
                 if (!canWriteToCloud()) return@launch
                 repository.ensureAllSellersHaveVendorCodes()
                 var hadFailure = false
+
+                // 0. Drain queued offline deletions FIRST so deleted sellers/transactions are removed from Firestore
+                appContext?.let { ctx ->
+                    val pendingVendors = SyncDeletionPrefs.getPendingDeleteVendorCodes(ctx, currentUserId)
+                    for (code in pendingVendors) {
+                        if (!isActiveAuthenticatedSession()) return@launch
+                        val delRes = financialSyncRepository.deleteVendorCatalogFromUserCloud(code, expectedUid = currentUserId)
+                        if (delRes.isSuccess) {
+                            SyncDeletionPrefs.clearPendingDeleteVendorCode(ctx, currentUserId, code)
+                        } else {
+                            hadFailure = true
+                        }
+                    }
+                    val pendingTrx = SyncDeletionPrefs.getPendingDeleteTransactions(ctx, currentUserId)
+                    for (trxNum in pendingTrx) {
+                        if (!isActiveAuthenticatedSession()) return@launch
+                        val delRes = financialSyncRepository.deleteTransactionFromFirestore(trxNum, expectedUid = currentUserId)
+                        if (delRes.isSuccess) {
+                            SyncDeletionPrefs.clearPendingDeleteTransaction(ctx, currentUserId, trxNum)
+                        } else {
+                            hadFailure = true
+                        }
+                    }
+                }
 
                 // 1. Back up Sellers & Products strictly to private `users/{uid}/vendors/{vendorCode}`
                 val sellers = repository.allSellers.first()
@@ -1180,14 +1227,416 @@ class LapakViewModel(
                     "Auto-Reset Harian ($hourLabel WIB): ${startupReset.resetProductsCount} produk (${startupReset.totalArchivedQty} sisa stok) diarsipkan & direset ke 0."
             }
 
-            // Flush queued push-only Firestore backup in background if online
-            if (_pendingSync.value && _isOnline.value && isActiveAuthenticatedSession()) {
-                flushPendingCloudBackup()
+            appContext?.let { ctx ->
+                OwnerNotificationPrefs.setActiveSession(ctx, currentUserId, _isOwner.value)
+                OwnerNotificationHelper.refreshSaleAlertChannel(ctx, currentUserId)
+                OwnerSaleMonitorService.syncServiceState(ctx)
+            }
+
+            // Safe Upgrade Gate:
+            // - Fresh device (empty Room) OR already approved -> start real-time listeners immediately.
+            // - Existing device with local data that hasn't aligned its cloud baseline yet ->
+            //   DO NOT blindly pull stale Firestore docs on top of clean local Room data!
+            val hasLocalData = repository.allSellers.first().isNotEmpty() ||
+                repository.allTransactions.first().isNotEmpty()
+            val approved = appContext?.let {
+                SyncDeletionPrefs.isRealtimePullApproved(it, currentUserId)
+            } ?: true
+
+            if (!hasLocalData || approved) {
+                appContext?.let { SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true) }
+                _needsSyncBaselineChoice.value = false
+                startRealtimeTwoDeviceSyncListeners()
+                if (_pendingSync.value && _isOnline.value && isActiveAuthenticatedSession()) {
+                    flushPendingCloudBackup()
+                }
+            } else {
+                _needsSyncBaselineChoice.value = true
+                _webSyncNotification.value =
+                    "Buka Pengaturan → Sinkronisasi Real-Time 2 HP untuk menyamakan data cloud dengan HP ini."
             }
 
             startOperationalCycleWatcher()
         }
         trackBackgroundJob(startupJob)
+    }
+
+    /**
+     * Attaches real-time Firestore snapshot listeners strictly to private `users/{uid}/...`
+     * with persistent tombstone filtering so deleted/stale cloud records never resurrect.
+     */
+    private fun startRealtimeTwoDeviceSyncListeners() {
+        val uid = currentUserId
+        if (uid.isBlank() || !isActiveAuthenticatedSession()) return
+        if (!realtimeListenersStarted.compareAndSet(false, true)) return
+
+        // 1. Vendors & Products catalog (self-echo skipped via sourceDeviceId + tombstones skipped)
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                financialSyncRepository.observeVendorsCatalogWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "Vendor listener error: ${e.message}") }
+                    .collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        if (batch.items.isNotEmpty()) {
+                            val delCodes = appContext?.let { SyncDeletionPrefs.getDeletedVendorCodes(it, uid) }.orEmpty()
+                            val delNames = appContext?.let { SyncDeletionPrefs.getDeletedSellerNames(it, uid) }.orEmpty()
+                            repository.mergeCloudVendorsCatalog(
+                                vendors = batch.items,
+                                currentDeviceId = currentDeviceId,
+                                ignoreSourceDeviceCheck = false,
+                                ignoredVendorCodes = delCodes,
+                                ignoredSellerNames = delNames
+                            )
+                            if (!batch.isFromCache && !_pendingSync.value) {
+                                markCloudSyncedNow()
+                            }
+                        }
+                    }
+            }
+        )
+
+        // 2. Transactions + Real-Time Owner Sale Alert with sound (deduped via OwnerNotificationPrefs + tombstones)
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                var trxBaselineSet = false
+                var trxBaselineMs = System.currentTimeMillis() - 10_000L
+                financialSyncRepository.observeTransactionsWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "Transaction listener error: ${e.message}") }
+                    .collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        val ctx = appContext
+                        val delCodes = ctx?.let { SyncDeletionPrefs.getDeletedVendorCodes(it, uid) }.orEmpty()
+                        val delNames = ctx?.let { SyncDeletionPrefs.getDeletedSellerNames(it, uid) }.orEmpty()
+                        val delTrx = ctx?.let { SyncDeletionPrefs.getDeletedTransactionNumbers(it, uid) }.orEmpty()
+
+                        if (batch.items.isNotEmpty()) {
+                            repository.mergeCloudTransactions(
+                                transactions = batch.items,
+                                ignoredVendorCodes = delCodes,
+                                ignoredSellerNames = delNames,
+                                ignoredTransactionNumbers = delTrx
+                            )
+                        }
+
+                        if (!trxBaselineSet) {
+                            if (ctx != null) {
+                                for (t in batch.items) {
+                                    OwnerNotificationPrefs.markTransactionNotified(ctx, t.transactionNumber, uid)
+                                }
+                            }
+                            if (!batch.isFromCache) {
+                                trxBaselineSet = true
+                                trxBaselineMs = System.currentTimeMillis() - 10_000L
+                            }
+                            return@collect
+                        }
+
+                        if (!batch.isFromCache) {
+                            if (!_pendingSync.value) markCloudSyncedNow()
+                            if (ctx != null && _isOwner.value && OwnerNotificationPrefs.isNotificationsEnabled(ctx, uid)) {
+                                for (t in batch.items) {
+                                    if (t.cancelled) continue
+                                    if (t.transactionNumber.trim() in delTrx) continue
+                                    if (t.timestampMillis in 1 until trxBaselineMs) continue
+                                    if (OwnerNotificationPrefs.isLocalCreatedTransaction(ctx, t.transactionNumber, uid)) continue
+                                    val isFirst = OwnerNotificationPrefs.markTransactionNotified(ctx, t.transactionNumber, uid)
+                                    if (!isFirst) continue
+
+                                    val summary = t.items.take(3).joinToString(", ") {
+                                        if (it.quantity > 0) "${it.productName} x${it.quantity}" else it.productName
+                                    }
+                                    OwnerNotificationHelper.showNewSaleNotification(
+                                        context = ctx,
+                                        trxNumber = t.transactionNumber,
+                                        totalAmount = t.totalAmount,
+                                        itemsCount = t.totalItemsCount,
+                                        paymentMethod = t.paymentMethod,
+                                        summaryText = summary,
+                                        uid = uid
+                                    )
+                                    _webSyncNotification.value =
+                                        "Penjualan Baru: ${formatRupiah(t.totalAmount)} (${t.paymentMethod}) • ${t.transactionNumber}"
+                                }
+                            }
+                        }
+                    }
+            }
+        )
+
+        // 3. Operating Expenses
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                financialSyncRepository.observeExpensesWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "Expense listener error: ${e.message}") }
+                    .collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        if (batch.items.isNotEmpty()) {
+                            repository.mergeCloudExpenses(batch.items)
+                        }
+                    }
+            }
+        )
+
+        // 4. Seller Settlements (Pembayaran Setoran)
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                financialSyncRepository.observeSettlementsWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "Settlement listener error: ${e.message}") }
+                    .collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        if (batch.items.isNotEmpty()) {
+                            val delCodes = appContext?.let { SyncDeletionPrefs.getDeletedVendorCodes(it, uid) }.orEmpty()
+                            val delNames = appContext?.let { SyncDeletionPrefs.getDeletedSellerNames(it, uid) }.orEmpty()
+                            repository.mergeCloudSettlements(
+                                settlements = batch.items,
+                                ignoredVendorCodes = delCodes,
+                                ignoredSellerNames = delNames
+                            )
+                        }
+                    }
+            }
+        )
+
+        // 5. Daily Closing Archives
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                financialSyncRepository.observeDailyClosingsWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "DailyClosing listener error: ${e.message}") }
+                    .collect { batch ->
+                        if (!isActiveAuthenticatedSession()) return@collect
+                        if (batch.items.isNotEmpty()) {
+                            repository.mergeCloudDailyClosings(batch.items)
+                        }
+                    }
+            }
+        )
+
+        // 6. User Settings (cashier visibility, auto-closing, shop name)
+        trackListenerJob(
+            viewModelScope.launch(Dispatchers.IO) {
+                financialSyncRepository.observeUserSettingsWithMetadata(uid)
+                    .catch { e -> Log.w("LapakSync", "UserSettings listener error: ${e.message}") }
+                    .collect { doc ->
+                        if (!isActiveAuthenticatedSession() || doc == null) return@collect
+                        repository.applyCloudUserSettings(doc)
+                    }
+            }
+        )
+    }
+
+    /**
+     * Authoritatively aligns Firestore `users/{uid}/...` to match THIS phone's exact local Room state:
+     * 1. Deletes every stale/old/ghost vendor, transaction, expense, and settlement in Firestore
+     *    that no longer exists locally.
+     * 2. Uploads all current local records (with exact isPaidToVendor flags, sellers, products, stocks).
+     * 3. Approves & enables real-time 2-HP listeners.
+     */
+    fun pushLocalAsAuthoritativeCloudSnapshot(onComplete: (Boolean, String) -> Unit) {
+        if (!isActiveAuthenticatedSession()) {
+            onComplete(false, "Sesi akun tidak aktif.")
+            return
+        }
+        if (!_isOnline.value) {
+            onComplete(false, "Tidak ada koneksi internet. Sambungkan internet lalu coba lagi.")
+            return
+        }
+        if (!flushSyncInProgress.compareAndSet(false, true)) {
+            onComplete(false, "Sinkronisasi lain sedang berjalan. Tunggu sebentar lalu coba lagi.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSyncingCloud.value = true
+            try {
+                repository.ensureAllSellersHaveVendorCodes()
+                val sellers = repository.allSellers.first()
+                val finSnap = repository.getFinancialSyncSnapshot()
+
+                val keepVendorCodes = sellers.map { it.vendorCode.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+                val keepTrxDocIds = finSnap.transactions.map {
+                    financialSyncRepository.buildTransactionDocId(it.transactionNumber)
+                }.toSet()
+                val keepExpDocIds = finSnap.expenses.map {
+                    financialSyncRepository.buildExpenseDocId(it)
+                }.toSet()
+                val keepPayDocIds = finSnap.payments.map {
+                    financialSyncRepository.buildSettlementDocId(it)
+                }.toSet()
+
+                // 1. Delete stale docs from Firestore FIRST so nothing old ever leaks back
+                val delRes = financialSyncRepository.deleteStaleCloudDocsNotIn(
+                    expectedUid = currentUserId,
+                    keepVendorCodes = keepVendorCodes,
+                    keepTransactionDocIds = keepTrxDocIds,
+                    keepExpenseDocIds = keepExpDocIds,
+                    keepSettlementDocIds = keepPayDocIds
+                )
+                val deletedCount = delRes.getOrDefault(0)
+
+                // 2. Upload exact local snapshot to Firestore
+                var hadFailure = delRes.isFailure
+                for (seller in sellers) {
+                    if (!isActiveAuthenticatedSession()) return@launch
+                    val snap = repository.getSellerSyncSnapshotDirect(seller.id) ?: continue
+                    if (financialSyncRepository.syncVendorCatalogToUserCloud(
+                            sellerDetail = snap.sellerDetail,
+                            sellerProducts = snap.sellerProducts,
+                            sourceDeviceId = currentDeviceId,
+                            expectedUid = currentUserId,
+                            allowStockOverwrite = true
+                        ).isFailure
+                    ) {
+                        hadFailure = true
+                    }
+                }
+                val sellersById = finSnap.sellers.associateBy { it.id }
+                val sellerStatusById = repository.sellersWithStats.first()
+                    .associate { it.seller.id to it.paymentStatus }
+                for (trx in finSnap.transactions) {
+                    if (!isActiveAuthenticatedSession()) return@launch
+                    val trxItems = finSnap.itemsByTransactionId[trx.id].orEmpty()
+                    if (financialSyncRepository.syncTransactionToFirestore(trx, trxItems, expectedUid = currentUserId).isFailure) {
+                        hadFailure = true
+                    }
+                }
+                for (exp in finSnap.expenses) {
+                    if (!isActiveAuthenticatedSession()) return@launch
+                    if (financialSyncRepository.syncExpenseToFirestore(exp, expectedUid = currentUserId).isFailure) {
+                        hadFailure = true
+                    }
+                }
+                for (pay in finSnap.payments) {
+                    if (!isActiveAuthenticatedSession()) return@launch
+                    val seller = sellersById[pay.sellerId]
+                    val status = sellerStatusById[pay.sellerId] ?: "SEBAGIAN"
+                    if (financialSyncRepository.syncSettlementToFirestore(pay, seller, status, expectedUid = currentUserId).isFailure) {
+                        hadFailure = true
+                    }
+                }
+                val archives = repository.allDailyClosingArchives.first()
+                for (archive in archives) {
+                    if (!isActiveAuthenticatedSession()) return@launch
+                    val items = LapakRepository.decodeClosingItemsJson(archive.itemsBreakdownJson)
+                    financialSyncRepository.syncDailyClosingToFirestore(archive, items, expectedUid = currentUserId)
+                }
+                val profile = repository.shopProfile.first()
+                financialSyncRepository.syncBusinessNameToFirestore(
+                    businessName = profile.shopName.trim().ifEmpty { "Lapak Kita" },
+                    expectedUid = currentUserId
+                )
+                financialSyncRepository.syncUserSettingsToFirestore(repository.appSettings.first(), expectedUid = currentUserId)
+
+                appContext?.let {
+                    SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true)
+                }
+                _needsSyncBaselineChoice.value = false
+                markCloudSyncedNow()
+                startRealtimeTwoDeviceSyncListeners()
+
+                val msg = if (hadFailure) {
+                    "Sebagian data lama gagal dihapus. Pastikan internet stabil lalu ulangi."
+                } else {
+                    "Cloud berhasil disamakan dengan HP ini! ($deletedCount data lama/ganda dihapus dari cloud)"
+                }
+                withContext(Dispatchers.Main) { onComplete(!hadFailure, msg) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    onComplete(false, e.message ?: "Gagal menyamakan data cloud.")
+                }
+            } finally {
+                _isSyncingCloud.value = false
+                flushSyncInProgress.set(false)
+            }
+        }
+    }
+
+    fun approvePullFromCloudAndStartSync(onComplete: (Boolean, String) -> Unit) {
+        appContext?.let {
+            SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true)
+        }
+        _needsSyncBaselineChoice.value = false
+        startRealtimeTwoDeviceSyncListeners()
+        onComplete(true, "Sinkronisasi real-time dari cloud diaktifkan.")
+    }
+
+    fun loadSellerCleanupSummaries(onReady: (List<LapakRepository.SellerCleanupSummary>) -> Unit) {
+        viewModelScope.launch {
+            val summaries = repository.getSellerCleanupSummaries()
+            onReady(summaries)
+        }
+    }
+
+    fun deleteSellersBulk(
+        sellers: List<Seller>,
+        deleteAssociatedRecords: Boolean,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        if (sellers.isEmpty()) {
+            onComplete(false, "Pilih minimal 1 penyetor.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = repository.deleteSellersCompletely(sellers, deleteAssociatedRecords)
+            appContext?.let { ctx ->
+                for (s in sellers) {
+                    SyncDeletionPrefs.markSellerDeleted(ctx, currentUserId, s.vendorCode, s.name)
+                }
+                for (trxNum in res.deletedTransactionNumbers) {
+                    SyncDeletionPrefs.markTransactionDeleted(ctx, currentUserId, trxNum)
+                }
+            }
+
+            if (canWriteToCloud() && _isOnline.value) {
+                for (code in res.deletedSellerVendorCodes) {
+                    if (financialSyncRepository.deleteVendorCatalogFromUserCloud(code, expectedUid = currentUserId).isSuccess) {
+                        appContext?.let { SyncDeletionPrefs.clearPendingDeleteVendorCode(it, currentUserId, code) }
+                    }
+                }
+                for (trxNum in res.deletedTransactionNumbers) {
+                    if (financialSyncRepository.deleteTransactionFromFirestore(trxNum, expectedUid = currentUserId).isSuccess) {
+                        appContext?.let { SyncDeletionPrefs.clearPendingDeleteTransaction(it, currentUserId, trxNum) }
+                    }
+                }
+                for (pay in res.deletedPayments) {
+                    financialSyncRepository.deleteSettlementFromFirestore(pay, expectedUid = currentUserId)
+                }
+                if (res.affectedTransactionsToResync.isNotEmpty()) {
+                    val finSnap = repository.getFinancialSyncSnapshot()
+                    for (trxId in res.affectedTransactionsToResync) {
+                        val trx = finSnap.transactions.firstOrNull { it.id == trxId } ?: continue
+                        val trxItems = finSnap.itemsByTransactionId[trx.id].orEmpty()
+                        financialSyncRepository.syncTransactionToFirestore(trx, trxItems, expectedUid = currentUserId)
+                    }
+                }
+            } else {
+                markPendingCloudSync()
+            }
+
+            val extra = if (deleteAssociatedRecords && res.deletedTransactionNumbers.isNotEmpty()) {
+                " & ${res.deletedTransactionNumbers.size} transaksi lama"
+            } else ""
+            withContext(Dispatchers.Main) {
+                onComplete(true, "${sellers.size} penyetor$extra dihapus permanen dari HP & cloud.")
+            }
+        }
+    }
+
+    fun markAllUnpaidAsPaidNow(onComplete: (Boolean, String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = repository.markAllUnpaidAsPaid()
+            if (result.markedItemsCount > 0) {
+                scheduleAutoFirestoreBackup(delayMs = 200L)
+            }
+            val msg = if (result.markedItemsCount > 0) {
+                "${result.markedItemsCount} item setoran ditandai LUNAS & sedang disinkronkan ke cloud."
+            } else {
+                "Semua setoran penyetor sudah dalam status LUNAS."
+            }
+            withContext(Dispatchers.Main) {
+                onComplete(true, msg)
+            }
+        }
     }
 
     private fun startOperationalCycleWatcher() {
@@ -1307,6 +1756,8 @@ class LapakViewModel(
         onDone: () -> Unit
     ) {
         viewModelScope.launch {
+            val newVendorCode = VendorCodeGenerator.generateVendorCode()
+            appContext?.let { SyncDeletionPrefs.unmarkSellerDeletedIfRecreated(it, currentUserId, newVendorCode, name) }
             val newId = repository.addSeller(
                 Seller(
                     name = name,
@@ -1314,7 +1765,7 @@ class LapakViewModel(
                     address = address,
                     notes = notes,
                     status = SellerStatus.AKTIF,
-                    vendorCode = VendorCodeGenerator.generateVendorCode(),
+                    vendorCode = newVendorCode,
                     writeToken = VendorCodeGenerator.generateWriteToken(),
                     customAdminFeeType = customFeeType,
                     customAdminFeeValue = customFeeValue
@@ -1365,11 +1816,17 @@ class LapakViewModel(
 
     fun deleteSeller(seller: Seller, onDone: () -> Unit) {
         viewModelScope.launch {
+            appContext?.let {
+                SyncDeletionPrefs.markSellerDeleted(it, currentUserId, seller.vendorCode, seller.name)
+            }
             repository.deleteSeller(seller)
             if (canWriteToCloud() && _isOnline.value) {
                 trackBackgroundJob(
                     viewModelScope.launch(Dispatchers.IO) {
-                        financialSyncRepository.deleteVendorCatalogFromUserCloud(seller.vendorCode, expectedUid = currentUserId)
+                        val delRes = financialSyncRepository.deleteVendorCatalogFromUserCloud(seller.vendorCode, expectedUid = currentUserId)
+                        if (delRes.isSuccess) {
+                            appContext?.let { SyncDeletionPrefs.clearPendingDeleteVendorCode(it, currentUserId, seller.vendorCode) }
+                        }
                     }
                 )
             }
@@ -1518,6 +1975,170 @@ class LapakViewModel(
         }
     }
 
+    // --- DAILY READY STOCK TEMPLATES (REUSE YESTERDAY'S READY STOCK) ---
+
+    fun getSavedStockTemplates(): List<SavedStockTemplate> {
+        val ctx = appContext ?: return emptyList()
+        return StockTemplateStorage.getTemplates(ctx, currentUserId)
+    }
+
+    fun saveCurrentReadyStockAsTemplate(
+        name: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val ctx = appContext ?: run {
+            onComplete(false, "Penyimpanan lokal tidak tersedia.")
+            return
+        }
+        val readyItems = productsWithDetails.value
+            .filter { it.currentStock > 0 }
+            .map {
+                StockTemplateItem(
+                    productId = it.product.id,
+                    sellerId = it.seller.id,
+                    productName = it.product.name,
+                    sellerName = it.seller.name,
+                    unit = it.product.unit,
+                    quantity = it.currentStock
+                )
+            }
+        val saved = StockTemplateStorage.saveTemplate(ctx, currentUserId, name, readyItems)
+        if (saved != null) {
+            onComplete(true, "Template '${saved.name}' (${saved.itemCount} menu) disimpan.")
+        } else {
+            onComplete(false, "Belum ada produk dengan stok ready untuk disimpan.")
+        }
+    }
+
+    fun deleteSavedStockTemplate(templateId: String) {
+        appContext?.let { StockTemplateStorage.deleteTemplate(it, currentUserId, templateId) }
+    }
+
+    fun snapshotTodayReadyStockIfPresent() {
+        val ctx = appContext ?: return
+        val readyItems = productsWithDetails.value
+            .filter { it.currentStock > 0 }
+            .map {
+                StockTemplateItem(
+                    productId = it.product.id,
+                    sellerId = it.seller.id,
+                    productName = it.product.name,
+                    sellerName = it.seller.name,
+                    unit = it.product.unit,
+                    quantity = it.currentStock
+                )
+            }
+        if (readyItems.isNotEmpty()) {
+            val todayKey = DailyClosingHelper.todayDateString()
+            StockTemplateStorage.saveDailyAutoSnapshot(ctx, currentUserId, todayKey, readyItems)
+        }
+    }
+
+    fun loadYesterdayReadyStockTemplate(
+        onReady: (sourceLabel: String, items: List<StockTemplateItem>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val fromRoom = repository.getYesterdayReadyStockTemplateData()
+            val ctx = appContext
+            val todayKey = DailyClosingHelper.todayDateString()
+            val currentById = productsWithDetails.value.associateBy { it.product.id }
+            val currentByKey = productsWithDetails.value.associateBy {
+                "${it.product.name.trim().lowercase()}|${it.seller.name.trim().lowercase()}"
+            }
+
+            val finalPair = if (fromRoom != null && fromRoom.second.isNotEmpty()) {
+                fromRoom
+            } else if (ctx != null) {
+                val snap = StockTemplateStorage.getLatestSnapshotBeforeDate(ctx, currentUserId, todayKey)
+                if (snap != null) {
+                    val matched = snap.second.mapNotNull { item ->
+                        val live = currentById[item.productId]
+                            ?: currentByKey["${item.productName.trim().lowercase()}|${item.sellerName.trim().lowercase()}"]
+                            ?: return@mapNotNull null
+                        item.copy(
+                            productId = live.product.id,
+                            sellerId = live.seller.id,
+                            productName = live.product.name,
+                            sellerName = live.seller.name,
+                            unit = live.product.unit
+                        )
+                    }
+                    if (matched.isNotEmpty()) "Dari Stok Ready ${snap.first}" to matched else null
+                } else null
+            } else null
+
+            withContext(Dispatchers.Main) {
+                if (finalPair != null) {
+                    onReady(finalPair.first, finalPair.second)
+                } else {
+                    onReady("", emptyList())
+                }
+            }
+        }
+    }
+
+    fun applyStockTemplate(
+        items: List<StockTemplateItem>,
+        replaceExact: Boolean,
+        label: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val valid = items.filter { it.quantity > 0 }
+        if (valid.isEmpty()) {
+            onComplete(false, "Pilih minimal 1 menu untuk diterapkan.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val liveById = productsWithDetails.value.associateBy { it.product.id }
+            var appliedCount = 0
+            var totalQtyApplied = 0
+            val note = if (label.isNotBlank()) "Template: $label" else "Template stok harian"
+
+            for (item in valid) {
+                val live = liveById[item.productId] ?: continue
+                if (replaceExact) {
+                    val res = repository.adjustProductStock(
+                        sellerId = live.seller.id,
+                        productId = live.product.id,
+                        targetStock = item.quantity,
+                        reason = note
+                    )
+                    if (res.isSuccess) {
+                        appliedCount++
+                        totalQtyApplied += item.quantity
+                    }
+                } else {
+                    val res = repository.depositStock(
+                        sellerId = live.seller.id,
+                        productId = live.product.id,
+                        quantity = item.quantity,
+                        unit = live.product.unit,
+                        sellingPrice = live.product.sellingPrice,
+                        sellerShare = live.product.sellerShare,
+                        notes = note
+                    )
+                    if (res.isSuccess) {
+                        appliedCount++
+                        totalQtyApplied += item.quantity
+                    }
+                }
+            }
+
+            if (appliedCount > 0) {
+                snapshotTodayReadyStockIfPresent()
+                scheduleAutoFirestoreBackup(delayMs = 250L)
+            }
+            val modeText = if (replaceExact) "disamakan" else "ditambahkan"
+            withContext(Dispatchers.Main) {
+                onComplete(
+                    appliedCount > 0,
+                    if (appliedCount > 0) "$appliedCount menu ($totalQtyApplied stok) berhasil $modeText!"
+                    else "Tidak ada produk yang cocok untuk diterapkan."
+                )
+            }
+        }
+    }
+
     // Cashier (Keranjang & Pembayaran)
     private val _cart = MutableStateFlow<List<CartItem>>(emptyList())
     val cart: StateFlow<List<CartItem>> = _cart.asStateFlow()
@@ -1637,9 +2258,12 @@ class LapakViewModel(
 
             if (result.isSuccess) {
                 val trx = result.getOrThrow()
+                appContext?.let { ctx ->
+                    OwnerNotificationPrefs.recordLocalCreatedTransaction(ctx, trx.transactionNumber, currentUserId)
+                }
                 _lastCompletedTransaction.value = trx
                 clearCart()
-                scheduleAutoFirestoreBackup()
+                scheduleAutoFirestoreBackup(delayMs = 150L)
                 onSuccess(trx)
             } else {
                 onError(result.exceptionOrNull()?.message ?: "Gagal memproses transaksi")

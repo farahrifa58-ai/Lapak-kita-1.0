@@ -94,6 +94,7 @@ fun SettingsScreen(
             blocked.add(SettingsSubPage.CADANGAN)
             blocked.add(SettingsSubPage.AUTO_CLOSING)
             blocked.add(SettingsSubPage.KUSTOMISASI_PENGGUNA)
+            blocked.add(SettingsSubPage.NOTIFIKASI)
         }
         if (!canAccessExpenses) {
             blocked.add(SettingsSubPage.BIAYA_OPERASIONAL)
@@ -214,6 +215,12 @@ fun SettingsScreen(
     var showConfirmMarkHistoricalPaid by remember { mutableStateOf(false) }
     var isMarkingHistoricalPaid by remember { mutableStateOf(false) }
     var showConfirmRestoreFirestore by remember { mutableStateOf(false) }
+    var showSellerCleanupDialog by remember { mutableStateOf(false) }
+    var sellerCleanupSummaries by remember { mutableStateOf<List<com.example.data.repository.LapakRepository.SellerCleanupSummary>>(emptyList()) }
+    var isDeletingSellersBulk by remember { mutableStateOf(false) }
+    var showConfirmPushLocalAuthoritative by remember { mutableStateOf(false) }
+    var showConfirmMarkAllPaid by remember { mutableStateOf(false) }
+    val needsSyncBaselineChoice by viewModel.needsSyncBaselineChoice.collectAsState()
 
     val signedInEmail = remember(viewModel.currentUserId) {
         Firebase.auth.currentUser?.email ?: "Admin Lapak"
@@ -360,6 +367,46 @@ fun SettingsScreen(
                     contentPadding = PaddingValues(top = 14.dp, bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // Safe Upgrade Gate Notice Banner (Owner only, when upgrading with existing local data)
+                    if (isOwner && needsSyncBaselineChoice) {
+                        item {
+                            SettingsSubPageCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.SyncProblem,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Samakan Data Cloud Sebelum Sinkron Real-Time",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        Text(
+                                            text = "Data lama di cloud ditahan agar tidak menimpa data HP ini. Ketuk Sinkronisasi Real-Time 2 HP untuk menyamakan.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Button(
+                                    onClick = { activeSubPage = SettingsSubPage.AKUN_CLOUD },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Text("Atur Sinkronisasi Sekarang", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
                     // 1. Profil Lapak
                     item {
                         SettingsMenuRowCard(
@@ -436,6 +483,22 @@ fun SettingsScreen(
                                 icon = Icons.Default.ManageAccounts,
                                 onClick = { activeSubPage = SettingsSubPage.KUSTOMISASI_PENGGUNA },
                                 testTag = "menu_kustomisasi_pengguna"
+                            )
+                        }
+
+                        item {
+                            val activeSoundLabel = remember(activeSubPage, viewModel.currentUserId) {
+                                com.example.util.OwnerNotificationHelper.resolveDisplaySoundName(context, viewModel.currentUserId)
+                            }
+                            val notifActive = remember(activeSubPage, viewModel.currentUserId) {
+                                com.example.util.OwnerNotificationPrefs.isNotificationsEnabled(context, viewModel.currentUserId)
+                            }
+                            SettingsMenuRowCard(
+                                title = "Notifikasi Penjualan & Nada",
+                                subtitle = if (notifActive) "Aktif • Nada: $activeSoundLabel" else "Nonaktif • Ketuk untuk mengatur",
+                                icon = Icons.Default.NotificationsActive,
+                                onClick = { activeSubPage = SettingsSubPage.NOTIFIKASI },
+                                testTag = "menu_notifikasi_owner"
                             )
                         }
                     }
@@ -556,19 +619,19 @@ fun SettingsScreen(
                         )
                     }
 
-                    // 10. Backup Otomatis Firestore
+                    // 10. Sinkronisasi Real-Time 2 HP
                     item {
                         val shortTimeFmt = remember { SimpleDateFormat("HH:mm", Locale("id", "ID")) }
                         val cloudSyncRowLabel = when {
                             !isOnline -> "Offline • Data tersimpan lokal"
-                            pendingSync -> "Menunggu backup ke Firestore..."
-                            lastCloudSyncAt != null -> "Backup terakhir: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
-                            else -> "Full Offline • Backup otomatis tiap 1 jam"
+                            pendingSync -> "Menyinkronkan ke HP lain..."
+                            lastCloudSyncAt != null -> "Tersinkron: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
+                            else -> "Aktif • Sinkron otomatis 2 HP"
                         }
                         SettingsMenuRowCard(
-                            title = "Backup Otomatis Firestore",
+                            title = "Sinkronisasi Real-Time 2 HP",
                             subtitle = "$signedInEmail • $cloudSyncRowLabel",
-                            icon = Icons.Default.CloudDone,
+                            icon = Icons.Default.Sync,
                             onClick = { activeSubPage = SettingsSubPage.AKUN_CLOUD },
                             testTag = "menu_status_akun_cloud"
                         )
@@ -798,6 +861,12 @@ fun SettingsScreen(
                                 )
                             }
 
+                            SettingsSubPage.NOTIFIKASI -> {
+                                OwnerNotificationSettingsSubPage(
+                                    currentUserId = viewModel.currentUserId
+                                )
+                            }
+
                             SettingsSubPage.PRINTER_SETTINGS -> {
                                 PrinterSettingsSubPage(
                                     selectedPrinterName = printerName,
@@ -974,6 +1043,20 @@ fun SettingsScreen(
                                     },
                                     onRestoreFromFirestoreClick = if (isOwner) {
                                         { showConfirmRestoreFirestore = true }
+                                    } else null,
+                                    onOpenSellerCleanupClick = if (isOwner) {
+                                        {
+                                            viewModel.loadSellerCleanupSummaries { list ->
+                                                sellerCleanupSummaries = list
+                                                showSellerCleanupDialog = true
+                                            }
+                                        }
+                                    } else null,
+                                    onPushLocalAuthoritativeClick = if (isOwner) {
+                                        { showConfirmPushLocalAuthoritative = true }
+                                    } else null,
+                                    onMarkAllUnpaidPaidClick = if (isOwner) {
+                                        { showConfirmMarkAllPaid = true }
                                     } else null,
                                     onSignOutClick = {
                                         onSignedOut()
@@ -1304,6 +1387,88 @@ fun SettingsScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                 ) {
                     Text("Tutup")
+                }
+            }
+        )
+    }
+
+    if (showSellerCleanupDialog) {
+        SellerCleanupDialog(
+            summaries = sellerCleanupSummaries,
+            isProcessing = isDeletingSellersBulk,
+            onDeleteSelected = { sellersToDelete, deleteRecords ->
+                isDeletingSellersBulk = true
+                viewModel.deleteSellersBulk(sellersToDelete, deleteRecords) { _, msg ->
+                    isDeletingSellersBulk = false
+                    showSellerCleanupDialog = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { if (!isDeletingSellersBulk) showSellerCleanupDialog = false }
+        )
+    }
+
+    if (showConfirmPushLocalAuthoritative) {
+        AlertDialog(
+            onDismissRequest = { showConfirmPushLocalAuthoritative = false },
+            icon = {
+                Icon(Icons.Default.SyncLock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            title = { Text("Samakan Cloud ke Data HP Ini?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Semua penyetor, transaksi, atau data lama di Firestore yang tidak ada di HP ini akan dihapus permanen. Data di HP ini akan menjadi patokan utama untuk sinkronisasi real-time kedua HP.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmPushLocalAuthoritative = false
+                        viewModel.pushLocalAsAuthoritativeCloudSnapshot { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) {
+                    Text("Ya, Samakan Sekarang", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmPushLocalAuthoritative = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showConfirmMarkAllPaid) {
+        AlertDialog(
+            onDismissRequest = { showConfirmMarkAllPaid = false },
+            icon = {
+                Icon(Icons.Default.DoneAll, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            title = { Text("Tandai Semua Setoran LUNAS?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Seluruh item penjualan yang saat ini masih berstatus belum dibayar (termasuk hari ini) akan diubah menjadi LUNAS dan langsung disinkronkan ke cloud.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmMarkAllPaid = false
+                        viewModel.markAllUnpaidAsPaidNow { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) {
+                    Text("Ya, Tandai Lunas", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmMarkAllPaid = false }) {
+                    Text("Batal")
                 }
             }
         )

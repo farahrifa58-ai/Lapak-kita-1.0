@@ -368,4 +368,50 @@ interface LapakDao {
 
     @Query("DELETE FROM sellers")
     suspend fun clearSellers()
+
+    // Targeted seller & orphan cleanup
+    @Query("DELETE FROM transaction_items WHERE sellerId = :sellerId")
+    suspend fun deleteTransactionItemsBySeller(sellerId: Long)
+
+    @Query("DELETE FROM stock_movements WHERE sellerId = :sellerId")
+    suspend fun deleteStockMovementsBySeller(sellerId: Long)
+
+    @Query("DELETE FROM stock_lots WHERE productId IN (SELECT id FROM products WHERE sellerId = :sellerId)")
+    suspend fun deleteStockLotsBySeller(sellerId: Long)
+
+    @Query("DELETE FROM products WHERE sellerId = :sellerId")
+    suspend fun deleteProductsBySeller(sellerId: Long)
+
+    @Query("DELETE FROM seller_payments WHERE sellerId = :sellerId")
+    suspend fun deleteSellerPaymentsBySeller(sellerId: Long)
+
+    @Query("DELETE FROM seller_status_history WHERE sellerId = :sellerId")
+    suspend fun deleteSellerStatusHistoryBySeller(sellerId: Long)
+
+    @Query("SELECT * FROM transactions WHERE id NOT IN (SELECT DISTINCT transactionId FROM transaction_items)")
+    suspend fun getEmptyTransactionsDirect(): List<LapakTransaction>
+
+    @Query("DELETE FROM transactions WHERE id IN (:transactionIds)")
+    suspend fun deleteTransactionsByIds(transactionIds: List<Long>)
+
+    @Query("UPDATE transactions SET totalAmount = (SELECT IFNULL(SUM(subtotal), 0) FROM transaction_items WHERE transactionId = transactions.id), totalItemsCount = (SELECT IFNULL(SUM(quantity), 0) FROM transaction_items WHERE transactionId = transactions.id), totalAdminProfit = (SELECT IFNULL(SUM(totalAdminProfit), 0) FROM transaction_items WHERE transactionId = transactions.id), totalSellerShare = (SELECT IFNULL(SUM(totalSellerShare), 0) FROM transaction_items WHERE transactionId = transactions.id) WHERE id IN (:transactionIds)")
+    suspend fun recomputeTransactionTotalsByIds(transactionIds: List<Long>)
+
+    @Query("SELECT DISTINCT transactionId FROM transaction_items WHERE sellerId = :sellerId")
+    suspend fun getTransactionIdsContainingSeller(sellerId: Long): List<Long>
+
+    @Query("""
+        SELECT ti.* FROM transaction_items ti
+        INNER JOIN transactions t ON ti.transactionId = t.id
+        WHERE t.isCancelled = 0 AND ti.isPaidToVendor = 0
+    """)
+    suspend fun getAllUnpaidSoldItemsDirect(): List<TransactionItem>
+
+    @Query("""
+        UPDATE transaction_items
+        SET isPaidToVendor = 1, paymentBatchId = :batchId
+        WHERE isPaidToVendor = 0
+          AND transactionId IN (SELECT id FROM transactions WHERE isCancelled = 0)
+    """)
+    suspend fun markAllUnpaidItemsAsPaid(batchId: String)
 }

@@ -89,6 +89,9 @@ fun SellersScreen(
     var supplierSalesListTargetSeller by remember { mutableStateOf<Seller?>(null) }
     var showPayoutHistoryDialog by remember { mutableStateOf(false) }
     var payoutHistoryInitialSellerId by remember { mutableStateOf<Long?>(null) }
+    var showSellerCleanupDialog by remember { mutableStateOf(false) }
+    var sellerCleanupSummaries by remember { mutableStateOf<List<com.example.data.repository.LapakRepository.SellerCleanupSummary>>(emptyList()) }
+    var isDeletingSellersBulk by remember { mutableStateOf(false) }
 
     val productsBySellerId = remember(allProductsWithDetails) {
         allProductsWithDetails.groupBy { it.product.sellerId }
@@ -392,6 +395,42 @@ fun SellersScreen(
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (isOwner) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.loadSellerCleanupSummaries { list ->
+                                    sellerCleanupSummaries = list
+                                    showSellerCleanupDialog = true
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_sellers_bulk_cleanup")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = "Hapus Beberapa Penyetor",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Rapikan / Hapus Penyetor Lama atau Ganda",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -1116,6 +1155,22 @@ fun SellersScreen(
                 viewModel.openPaymentReceiptFromHistory(payment)
             },
             onDismiss = { showPayoutHistoryDialog = false }
+        )
+    }
+
+    if (showSellerCleanupDialog) {
+        SellerCleanupDialog(
+            summaries = sellerCleanupSummaries,
+            isProcessing = isDeletingSellersBulk,
+            onDeleteSelected = { sellersToDelete, deleteRecords ->
+                isDeletingSellersBulk = true
+                viewModel.deleteSellersBulk(sellersToDelete, deleteRecords) { _, msg ->
+                    isDeletingSellersBulk = false
+                    showSellerCleanupDialog = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { if (!isDeletingSellersBulk) showSellerCleanupDialog = false }
         )
     }
 }

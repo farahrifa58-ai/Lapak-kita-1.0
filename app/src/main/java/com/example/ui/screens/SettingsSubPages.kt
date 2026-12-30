@@ -48,13 +48,14 @@ enum class SettingsSubPage(
     PROMOSI("Kustomisasi Promosi", "Template poster & teks ajakan"),
     AUTO_CLOSING("Auto Tutup Buku Harian", "Jadwal tutup buku otomatis & aturan sisa stok"),
     KUSTOMISASI_PENGGUNA("Kustomisasi Pengguna (Kasir)", "Atur tampilan Omset, Untung & Operasional di HP Kasir"),
+    NOTIFIKASI("Notifikasi Penjualan & Nada", "Nada dering real-time & aktif saat layar terkunci"),
     PRINTER_SETTINGS("Kustomisasi Print & Printer", "Pilih printer Bluetooth & ukuran kertas struk"),
     RESET_STOK("Reset Stok Harian", "Siklus otomatis & reset manual"),
     BIAYA_OPERASIONAL("Biaya Operasional", "Catat pengeluaran rutin lapak"),
     CADANGAN("Cadangan & Pemulihan", "Backup manual Google Drive & file JSON"),
     TEMA_BAHASA("Tema & Bahasa", "Tampilan terang/gelap & bahasa"),
     TUTORIAL("Tutorial & Panduan Penggunaan", "4 alur lengkap operasional lapak"),
-    AKUN_CLOUD("Backup Otomatis Firestore", "Mode full offline • Backup cloud otomatis")
+    AKUN_CLOUD("Sinkronisasi Real-Time 2 HP", "1 akun email • Sinkron otomatis Owner & Kasir")
 }
 
 @Composable
@@ -1590,22 +1591,25 @@ internal fun AccountCloudSyncSubPage(
     syncTimeFormatter: SimpleDateFormat,
     onSyncNowClick: (() -> Unit)? = null,
     onRestoreFromFirestoreClick: (() -> Unit)? = null,
+    onOpenSellerCleanupClick: (() -> Unit)? = null,
+    onPushLocalAuthoritativeClick: (() -> Unit)? = null,
+    onMarkAllUnpaidPaidClick: (() -> Unit)? = null,
     onSignOutClick: () -> Unit
 ) {
     val lapakColors = LocalLapakColors.current
     val shortHourFormatter = SimpleDateFormat("HH:mm", java.util.Locale("id", "ID"))
     val syncHeadlineText = when {
-        isSyncingCloud -> "Menyimpan backup ke Firestore..."
+        isSyncingCloud -> "Menyinkronkan data ke cloud..."
         !isOnline -> "Offline — data tersimpan aman di HP"
-        pendingSync -> "Ada data menunggu backup ke Firestore"
-        lastCloudSyncAt != null -> "Backup terakhir: ${shortHourFormatter.format(Date(lastCloudSyncAt))}"
-        else -> "Auto-Backup Firestore Aktif"
+        pendingSync -> "Mengirim perubahan ke HP lain..."
+        lastCloudSyncAt != null -> "Tersinkron: ${shortHourFormatter.format(Date(lastCloudSyncAt))}"
+        else -> "Sinkronisasi Real-Time Aktif"
     }
     val syncDetailText = when {
-        !isOnline -> "Database lokal aktif 100% • Backup otomatis lanjut saat online"
-        pendingSync -> "Perubahan lokal akan dicadangkan otomatis ke Firestore"
-        lastCloudSyncAt != null -> "Otomatis tiap 1 jam saat online • ${syncTimeFormatter.format(Date(lastCloudSyncAt))}"
-        else -> "Backup otomatis ke Firestore berjalan tiap 1 jam saat terhubung internet"
+        !isOnline -> "Aplikasi tetap berjalan lokal • Sinkron otomatis lanjut saat online"
+        pendingSync -> "Perubahan sedang dikirim real-time ke semua HP di akun ini"
+        lastCloudSyncAt != null -> "Sinkronisasi real-time 2 HP aktif • ${syncTimeFormatter.format(Date(lastCloudSyncAt))}"
+        else -> "Semua produk, stok, edit & transaksi tersinkron otomatis antar HP dengan 1 email"
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1682,7 +1686,7 @@ internal fun AccountCloudSyncSubPage(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Full Offline (Database Lokal)",
+                    text = "Real-Time 2 HP + Offline-First",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = lapakColors.omzetCardAccent,
@@ -1834,10 +1838,92 @@ internal fun AccountCloudSyncSubPage(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Seluruh transaksi, stok, penyetor, dan laporan disimpan langsung di HP (Full Offline) sehingga tetap lancar tanpa internet. Portal web penyetor & database online real-time telah dinonaktifkan. Yang online hanya backup otomatis ke Firestore serta backup manual ke Google Drive.",
+                        text = "Semua produk, stok, penyetor, edit, dan transaksi tersinkron otomatis secara real-time antar HP Owner & Kasir dengan 1 akun email (web portal tetap nonaktif).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+            }
+        }
+
+        // Card 2b: Rapikan Penyetor & Data Cloud (Owner only)
+        if (isOwner && (onOpenSellerCleanupClick != null || onPushLocalAuthoritativeClick != null || onMarkAllUnpaidPaidClick != null)) {
+            SettingsSubPageCard {
+                Text(
+                    text = "Rapikan Penyetor & Data Cloud",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Gunakan alat ini jika muncul penyetor lama dari cloud atau ada setoran lama yang belum berubah jadi lunas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (onOpenSellerCleanupClick != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onOpenSellerCleanupClick,
+                        enabled = !isSyncingCloud,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_open_seller_cleanup")
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Pilih & Hapus Penyetor Lama / Ganda",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (onPushLocalAuthoritativeClick != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onPushLocalAuthoritativeClick,
+                        enabled = !isSyncingCloud,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_push_local_authoritative")
+                    ) {
+                        Icon(Icons.Default.SyncLock, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Samakan Cloud ke Data HP Ini (Hapus Data Lama)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (onMarkAllUnpaidPaidClick != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onMarkAllUnpaidPaidClick,
+                        enabled = !isSyncingCloud,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_mark_all_unpaid_paid")
+                    ) {
+                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Tandai Semua Setoran Saat Ini LUNAS",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }

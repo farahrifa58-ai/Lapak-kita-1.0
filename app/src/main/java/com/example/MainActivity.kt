@@ -1,16 +1,20 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
@@ -76,6 +80,9 @@ import com.example.ui.theme.LocalLapakColors
 import com.example.ui.viewmodel.AppScreen
 import com.example.ui.viewmodel.LapakViewModel
 import com.example.util.CloudAutoBackupWorker
+import com.example.util.OwnerNotificationHelper
+import com.example.util.OwnerNotificationPrefs
+import com.example.util.OwnerSaleMonitorService
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -321,7 +328,8 @@ class MainActivity : ComponentActivity() {
                                             licenseStorage = licenseStorage,
                                             currentUserId = state.uid,
                                             currentDeviceId = licenseStorage.getDeviceId(),
-                                            initialBusinessName = state.businessName
+                                            initialBusinessName = state.businessName,
+                                            appContext = appContext
                                         )
                                     }
                                 }
@@ -349,8 +357,10 @@ class MainActivity : ComponentActivity() {
                                         try {
                                             // 1. FIRST unsubscribe all Firestore listeners & reset in-memory state
                                             viewModel.teardownSessionAndUnsubscribe()
-                                            // 1b. Cancel hourly WorkManager auto-backup for this UID
+                                            // 1b. Cancel hourly WorkManager auto-backup & background sale monitor for this UID
                                             CloudAutoBackupWorker.cancelHourlyAutoBackup(appContext, uidToTearDown)
+                                            OwnerNotificationPrefs.clearActiveSession(appContext)
+                                            OwnerSaleMonitorService.stopService(appContext)
                                             // 2. Clear cached offline session for this UID
                                             licenseStorage.clearSession(uidToTearDown)
                                             // 3. Immediately unmount AuthenticatedAppShell (triggers onDispose -> clear store & close DB)
@@ -408,6 +418,30 @@ private fun AuthenticatedAppShell(
     // Schedule hourly periodic WorkManager auto-backup to Firestore when authenticated
     LaunchedEffect(viewModel.currentUserId) {
         CloudAutoBackupWorker.scheduleHourlyAutoBackup(context, viewModel.currentUserId)
+    }
+
+    // Request POST_NOTIFICATIONS smoothly on Android 13+ when in Owner mode and keep monitor service synced
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            OwnerNotificationHelper.refreshSaleAlertChannel(context, viewModel.currentUserId)
+            OwnerSaleMonitorService.syncServiceState(context)
+        }
+    }
+    LaunchedEffect(viewModel.currentUserId, isOwner) {
+        OwnerNotificationPrefs.setActiveSession(context, viewModel.currentUserId, isOwner)
+        if (isOwner) {
+            OwnerNotificationHelper.refreshSaleAlertChannel(context, viewModel.currentUserId)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !OwnerNotificationHelper.hasNotificationPermission(context)
+            ) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            OwnerSaleMonitorService.syncServiceState(context)
+        } else {
+            OwnerSaleMonitorService.stopService(context)
+        }
     }
 
     // Observe internet connectivity via ConnectivityManager.NetworkCallback to auto-flush pending syncs

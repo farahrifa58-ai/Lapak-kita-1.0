@@ -67,128 +67,140 @@ fun SellerPaymentAccountCopyCard(
         }
     }
 
-    val hasAny = seller.hasAnyPaymentAccount()
-    val highlightBank = activeMethod.startsWith("Transfer", ignoreCase = true)
-    val highlightEwallet = activeMethod.startsWith("E-Wallet", ignoreCase = true)
+    val showBank = activeMethod.startsWith("Transfer", ignoreCase = true)
+    val showEwallet = activeMethod.startsWith("E-Wallet", ignoreCase = true)
 
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (hasAny && (highlightBank || highlightEwallet)) {
-                EmeraldPrimary.copy(alpha = 0.45f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            }
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+    AnimatedVisibility(visible = showBank || showEwallet) {
+        val cardTitle = if (showBank) "Rekening Bank Penyetor" else "Nomor E-Wallet Penyetor"
+        val headerIcon = if (showBank) Icons.Default.AccountBalance else Icons.Default.AccountBalanceWallet
+        val hasRelevantInfo = if (showBank) seller.hasBankInfo() else seller.hasEwalletInfo()
+
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (hasRelevantInfo) {
+                    EmeraldPrimary.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                }
+            )
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.AccountBalanceWallet,
-                        contentDescription = null,
-                        tint = EmeraldPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Rekening & E-Wallet",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                TextButton(
-                    onClick = onEditClick,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("payout_edit_account_btn")
-                ) {
-                    Icon(
-                        imageVector = if (hasAny) Icons.Default.Edit else Icons.Default.Add,
-                        contentDescription = if (hasAny) "Ubah rekening atau e-wallet" else "Tambah rekening atau e-wallet",
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (hasAny) "Ubah" else "Tambah",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            if (!hasAny) {
-                Text(
-                    text = "Simpan rekening bank atau nomor e-wallet (DANA, GoPay, OVO, dll) agar tinggal salin saat transfer.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    lineHeight = 16.sp
-                )
-            } else {
-                if (seller.hasBankInfo()) {
-                    val bankLabel = seller.bankName.trim().ifEmpty { "Bank" }
-                    PaymentAccountCopyRow(
-                        icon = Icons.Default.AccountBalance,
-                        iconTint = EmeraldDark,
-                        iconBg = EmeraldContainer,
-                        title = bankLabel,
-                        holderName = seller.bankAccountHolder,
-                        number = seller.bankAccountNumber,
-                        isHighlighted = highlightBank,
-                        isCopied = copiedKey == "BANK",
-                        copyTestTag = "payout_copy_bank_btn",
-                        onCopyClick = {
-                            copyPaymentNumberToClipboard(
-                                context = context,
-                                label = "No. Rek $bankLabel",
-                                number = seller.bankAccountNumber
-                            )
-                            copiedKey = "BANK"
-                        }
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = headerIcon,
+                            contentDescription = null,
+                            tint = if (showBank) EmeraldPrimary else Color(0xFF0277BD),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = cardTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = onEditClick,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("payout_edit_account_btn")
+                    ) {
+                        Icon(
+                            imageVector = if (hasRelevantInfo) Icons.Default.Edit else Icons.Default.Add,
+                            contentDescription = if (hasRelevantInfo) "Ubah rekening atau e-wallet" else "Tambah rekening atau e-wallet",
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (hasRelevantInfo) "Ubah" else "Tambah",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
 
-                if (seller.hasEwalletInfo()) {
-                    val ewalletLabel = seller.ewalletType.trim().ifEmpty { "E-Wallet" }
-                    val isDana = ewalletLabel.equals("DANA", ignoreCase = true)
-                    PaymentAccountCopyRow(
-                        icon = Icons.Default.AccountBalanceWallet,
-                        iconTint = if (isDana) Color(0xFF0277BD) else MaterialTheme.colorScheme.primary,
-                        iconBg = if (isDana) Color(0xFFE1F5FE) else MaterialTheme.colorScheme.primaryContainer,
-                        title = ewalletLabel,
-                        holderName = seller.ewalletHolder,
-                        number = seller.ewalletNumber,
-                        isHighlighted = highlightEwallet,
-                        isCopied = copiedKey == "EWALLET",
-                        copyTestTag = "payout_copy_ewallet_btn",
-                        onCopyClick = {
-                            copyPaymentNumberToClipboard(
-                                context = context,
-                                label = "Nomor $ewalletLabel",
-                                number = seller.ewalletNumber
-                            )
-                            copiedKey = "EWALLET"
-                        }
-                    )
+                if (showBank) {
+                    if (seller.hasBankInfo()) {
+                        val bankLabel = seller.bankName.trim().ifEmpty { "Bank" }
+                        PaymentAccountCopyRow(
+                            icon = Icons.Default.AccountBalance,
+                            iconTint = EmeraldDark,
+                            iconBg = EmeraldContainer,
+                            title = bankLabel,
+                            holderName = seller.bankAccountHolder,
+                            number = seller.bankAccountNumber,
+                            isHighlighted = true,
+                            isCopied = copiedKey == "BANK",
+                            copyTestTag = "payout_copy_bank_btn",
+                            onCopyClick = {
+                                copyPaymentNumberToClipboard(
+                                    context = context,
+                                    label = "No. Rek $bankLabel",
+                                    number = seller.bankAccountNumber
+                                )
+                                copiedKey = "BANK"
+                            }
+                        )
+                    } else {
+                        Text(
+                            text = "Belum ada rekening bank tersimpan untuk penyetor ini. Ketuk 'Tambah' untuk menyimpan (BCA, BRI, Mandiri, dll).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 16.sp
+                        )
+                    }
+                } else if (showEwallet) {
+                    if (seller.hasEwalletInfo()) {
+                        val ewalletLabel = seller.ewalletType.trim().ifEmpty { "E-Wallet" }
+                        val isDana = ewalletLabel.equals("DANA", ignoreCase = true)
+                        PaymentAccountCopyRow(
+                            icon = Icons.Default.AccountBalanceWallet,
+                            iconTint = if (isDana) Color(0xFF0277BD) else MaterialTheme.colorScheme.primary,
+                            iconBg = if (isDana) Color(0xFFE1F5FE) else MaterialTheme.colorScheme.primaryContainer,
+                            title = ewalletLabel,
+                            holderName = seller.ewalletHolder,
+                            number = seller.ewalletNumber,
+                            isHighlighted = true,
+                            isCopied = copiedKey == "EWALLET",
+                            copyTestTag = "payout_copy_ewallet_btn",
+                            onCopyClick = {
+                                copyPaymentNumberToClipboard(
+                                    context = context,
+                                    label = "Nomor $ewalletLabel",
+                                    number = seller.ewalletNumber
+                                )
+                                copiedKey = "EWALLET"
+                            }
+                        )
+                    } else {
+                        Text(
+                            text = "Belum ada nomor e-wallet tersimpan untuk penyetor ini. Ketuk 'Tambah' untuk menyimpan (DANA, GoPay, OVO, dll).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 16.sp
+                        )
+                    }
                 }
             }
         }

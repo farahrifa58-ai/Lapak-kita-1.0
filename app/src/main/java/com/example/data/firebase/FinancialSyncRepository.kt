@@ -519,6 +519,110 @@ class FinancialSyncRepository(
         }
     }
 
+    suspend fun deleteTransactionFromFirestore(
+        transactionNumber: String,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        val cleanNum = transactionNumber.trim()
+        if (cleanNum.isEmpty()) return Result.success(Unit)
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (_: Exception) {
+            return Result.success(Unit)
+        }
+        val docId = buildTransactionDocId(cleanNum)
+        val path = "users/$uid/transactions/$docId"
+        return try {
+            transactionsCollection(uid).document(docId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("FinancialSyncRepo", "Delete $path ignored/failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteSettlementFromFirestore(
+        payment: SellerPayment,
+        expectedUid: String? = null
+    ): Result<Unit> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (_: Exception) {
+            return Result.success(Unit)
+        }
+        val docId = buildSettlementDocId(payment)
+        val path = "users/$uid/settlements/$docId"
+        return try {
+            settlementsCollection(uid).document(docId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("FinancialSyncRepo", "Delete $path ignored/failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Deletes any stale documents in Firestore `users/{uid}/{vendors,transactions,expenses,settlements}`
+     * that do not exist in this device's authoritative local Room snapshot.
+     * Returns total number of stale cloud documents deleted.
+     */
+    suspend fun deleteStaleCloudDocsNotIn(
+        expectedUid: String,
+        keepVendorCodes: Set<String>,
+        keepTransactionDocIds: Set<String>,
+        keepExpenseDocIds: Set<String>,
+        keepSettlementDocIds: Set<String>
+    ): Result<Int> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        return try {
+            var deleted = 0
+            val upperKeepVendors = keepVendorCodes.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+
+            val vendorSnap = vendorsCatalogCollection(uid).get().await()
+            for (doc in vendorSnap.documents) {
+                if (doc.id.trim().uppercase() !in upperKeepVendors) {
+                    runCatching { doc.reference.delete().await(); deleted++ }
+                }
+            }
+
+            val trxSnap = transactionsCollection(uid).get().await()
+            for (doc in trxSnap.documents) {
+                if (doc.id !in keepTransactionDocIds) {
+                    runCatching { doc.reference.delete().await(); deleted++ }
+                }
+            }
+
+            val expSnap = expensesCollection(uid).get().await()
+            for (doc in expSnap.documents) {
+                if (doc.id !in keepExpenseDocIds) {
+                    runCatching { doc.reference.delete().await(); deleted++ }
+                }
+            }
+
+            val paySnap = settlementsCollection(uid).get().await()
+            for (doc in paySnap.documents) {
+                if (doc.id !in keepSettlementDocIds) {
+                    runCatching { doc.reference.delete().await(); deleted++ }
+                }
+            }
+
+            Result.success(deleted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("FinancialSyncRepo", "deleteStaleCloudDocsNotIn failed", e)
+            Result.failure(e)
+        }
+    }
+
     suspend fun syncSettlementToFirestore(
         payment: SellerPayment,
         seller: Seller?,

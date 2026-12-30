@@ -764,6 +764,103 @@ class LapakRepository(private val dao: LapakDao) {
         dao.deleteSeller(seller)
     }
 
+    data class SellerCleanupSummary(
+        val seller: Seller,
+        val productCount: Int,
+        val transactionItemCount: Int,
+        val paymentCount: Int,
+        val unpaidAmount: Double,
+        val totalSoldAmount: Double
+    )
+
+    data class DeletedSellerCleanupResult(
+        val deletedSellerVendorCodes: List<String>,
+        val deletedSellerNames: List<String>,
+        val deletedTransactionNumbers: List<String>,
+        val affectedTransactionsToResync: List<Long>,
+        val deletedPayments: List<SellerPayment>
+    )
+
+    suspend fun getSellerCleanupSummaries(): List<SellerCleanupSummary> = withContext(Dispatchers.IO) {
+        val sellers = dao.getAllSellersDirect()
+        val products = dao.getAllProductsDirect().groupBy { it.sellerId }
+        val payments = dao.getAllSellerPaymentsDirect().groupBy { it.sellerId }
+        val trxById = dao.getAllTransactionsDirect().associateBy { it.id }
+        val itemsBySeller = dao.getAllTransactionItemsDirect().groupBy { it.sellerId }
+
+        sellers.map { seller ->
+            val sellerItems = itemsBySeller[seller.id].orEmpty()
+            val validItems = sellerItems.filter { trxById[it.transactionId]?.isCancelled == false }
+            SellerCleanupSummary(
+                seller = seller,
+                productCount = products[seller.id].orEmpty().size,
+                transactionItemCount = sellerItems.size,
+                paymentCount = payments[seller.id].orEmpty().size,
+                unpaidAmount = validItems.filter { !it.isPaidToVendor }.sumOf { it.totalSellerShare },
+                totalSoldAmount = validItems.sumOf { it.totalSellerShare }
+            )
+        }.sortedWith(compareByDescending<SellerCleanupSummary> { it.unpaidAmount > 0.0 }.thenBy { it.seller.name.lowercase() })
+    }
+
+    /**
+     * Removes one or more sellers cleanly. When [deleteAssociatedRecords] is true, also removes
+     * their products, stock lots, movements, payout history, and transaction line items, deletes
+     * any transactions left empty, and recomputes totals for mixed transactions.
+     */
+    suspend fun deleteSellersCompletely(
+        sellers: List<Seller>,
+        deleteAssociatedRecords: Boolean = true
+    ): DeletedSellerCleanupResult = withContext(Dispatchers.IO) {
+        val deletedCodes = mutableListOf<String>()
+        val deletedNames = mutableListOf<String>()
+        val deletedTrxNumbers = mutableListOf<String>()
+        val affectedTrxIds = mutableSetOf<Long>()
+        val deletedPayments = mutableListOf<SellerPayment>()
+
+        val allPaymentsBySeller = dao.getAllSellerPaymentsDirect().groupBy { it.sellerId }
+
+        for (seller in sellers) {
+            if (seller.vendorCode.isNotBlank()) deletedCodes.add(seller.vendorCode.trim().uppercase())
+            if (seller.name.isNotBlank()) deletedNames.add(seller.name.trim())
+
+            if (deleteAssociatedRecords) {
+                affectedTrxIds.addAll(dao.getTransactionIdsContainingSeller(seller.id))
+                deletedPayments.addAll(allPaymentsBySeller[seller.id].orEmpty())
+                dao.deleteTransactionItemsBySeller(seller.id)
+                dao.deleteStockMovementsBySeller(seller.id)
+                dao.deleteStockLotsBySeller(seller.id)
+                dao.deleteProductsBySeller(seller.id)
+                dao.deleteSellerPaymentsBySeller(seller.id)
+                dao.deleteSellerStatusHistoryBySeller(seller.id)
+            }
+            dao.deleteSeller(seller)
+        }
+
+        val remainingTrxIdsToResync = mutableListOf<Long>()
+        if (deleteAssociatedRecords && affectedTrxIds.isNotEmpty()) {
+            val emptyTrx = dao.getEmptyTransactionsDirect()
+            val emptyIdsToDelete = emptyTrx.filter { it.id in affectedTrxIds }
+            if (emptyIdsToDelete.isNotEmpty()) {
+                deletedTrxNumbers.addAll(emptyIdsToDelete.map { it.transactionNumber })
+                dao.deleteTransactionsByIds(emptyIdsToDelete.map { it.id })
+            }
+            val emptyIdSet = emptyIdsToDelete.map { it.id }.toSet()
+            val stillPopulated = affectedTrxIds.filter { it !in emptyIdSet }
+            if (stillPopulated.isNotEmpty()) {
+                dao.recomputeTransactionTotalsByIds(stillPopulated)
+                remainingTrxIdsToResync.addAll(stillPopulated)
+            }
+        }
+
+        DeletedSellerCleanupResult(
+            deletedSellerVendorCodes = deletedCodes.distinct(),
+            deletedSellerNames = deletedNames.distinct(),
+            deletedTransactionNumbers = deletedTrxNumbers.distinct(),
+            affectedTransactionsToResync = remainingTrxIdsToResync,
+            deletedPayments = deletedPayments
+        )
+    }
+
     suspend fun updateSellerStatus(
         sellerId: Long,
         newStatus: SellerStatus,
@@ -1134,6 +1231,90 @@ data class FinancialData(
         )
 
         Result.success(lotId)
+    }
+
+    /**
+     * Resolves yesterday's (or closest earlier date's) ready stock list directly from Room history.
+     * Priority:
+     * 1. `daily_closing_archives` before today WIB (uses `qtyIn` if > 0 else `qtyLeftover`).
+     * 2. `stock_lots` deposited on the latest date before today WIB (summed `initialQty`).
+     */
+    suspend fun getYesterdayReadyStockTemplateData(
+        nowMillis: Long = System.currentTimeMillis()
+    ): Pair<String, List<com.example.util.StockTemplateItem>>? = withContext(Dispatchers.IO) {
+        val todayKey = DailyClosingHelper.todayDateString(nowMillis)
+        val allProducts = dao.getAllProductsDirect()
+        val allSellers = dao.getAllSellersDirect().associateBy { it.id }
+        val productById = allProducts.associateBy { it.id }
+        val productByKey = allProducts.associateBy { p ->
+            val sName = allSellers[p.sellerId]?.name.orEmpty().trim().lowercase()
+            "${p.name.trim().lowercase()}|$sName"
+        }
+
+        // 1. Try latest closing archive strictly before today
+        val archivesBeforeToday = dao.getAllDailyClosingArchivesDirect()
+            .filter { it.closingDate < todayKey }
+            .sortedByDescending { it.closingDate }
+        for (archive in archivesBeforeToday) {
+            val decoded = decodeClosingItemsJson(archive.itemsBreakdownJson)
+            val resolved = decoded.mapNotNull { rec ->
+                val qty = if (rec.qtyIn > 0) rec.qtyIn else rec.qtyLeftover
+                if (qty <= 0) return@mapNotNull null
+                val matchedProd = (if (rec.productId > 0L) productById[rec.productId] else null)
+                    ?: productByKey["${rec.productName.trim().lowercase()}|${rec.sellerName.trim().lowercase()}"]
+                    ?: return@mapNotNull null
+                val sellerName = allSellers[matchedProd.sellerId]?.name ?: rec.sellerName
+                com.example.util.StockTemplateItem(
+                    productId = matchedProd.id,
+                    sellerId = matchedProd.sellerId,
+                    productName = matchedProd.name,
+                    sellerName = sellerName,
+                    unit = matchedProd.unit,
+                    quantity = qty
+                )
+            }.groupBy { it.productId }
+                .values
+                .map { group -> group.first().copy(quantity = group.sumOf { it.quantity }) }
+                .sortedBy { it.productName.lowercase() }
+
+            if (resolved.isNotEmpty()) {
+                return@withContext "Dari Tutup Buku (${archive.closingDate})" to resolved
+            }
+        }
+
+        // 2. Fallback: stock_lots deposited on the latest date strictly before today
+        val (todayStart, _) = DailyClosingHelper.dayBoundsWib(todayKey)
+        val lotsBeforeToday = dao.getAllStockLotsDirect()
+            .filter { it.depositDate < todayStart && it.initialQty > 0 }
+        if (lotsBeforeToday.isEmpty()) return@withContext null
+
+        val wibDateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Jakarta")
+        }
+        val lotsByDate = lotsBeforeToday.groupBy { wibDateFmt.format(java.util.Date(it.depositDate)) }
+        val latestDateKey = lotsByDate.keys.maxOrNull() ?: return@withContext null
+        val lotsForDay = lotsByDate[latestDateKey].orEmpty()
+
+        val resolvedFromLots = lotsForDay
+            .groupBy { it.productId }
+            .mapNotNull { (prodId, prodLots) ->
+                val prod = productById[prodId] ?: return@mapNotNull null
+                val qty = prodLots.sumOf { it.initialQty }
+                if (qty <= 0) return@mapNotNull null
+                val sellerName = allSellers[prod.sellerId]?.name.orEmpty().ifBlank { "Penyetor" }
+                com.example.util.StockTemplateItem(
+                    productId = prod.id,
+                    sellerId = prod.sellerId,
+                    productName = prod.name,
+                    sellerName = sellerName,
+                    unit = prod.unit,
+                    quantity = qty
+                )
+            }
+            .sortedBy { it.productName.lowercase() }
+
+        if (resolvedFromLots.isEmpty()) null
+        else "Dari Stok Tanggal $latestDateKey" to resolvedFromLots
     }
 
     /**
@@ -1826,6 +2007,30 @@ data class FinancialData(
         }
         val batchId = "LEGACY-BULK-PAID-$todayStr-$nowMillis"
         dao.markUnpaidItemsBeforePaid(todayStart, batchId)
+        HistoricalPaidCleanupResult(
+            markedItemsCount = targetItems.size,
+            affectedTransactionIds = targetItems.map { it.transactionId }.toSet(),
+            affectedSellerIds = targetItems.map { it.sellerId }.toSet()
+        )
+    }
+
+    /**
+     * Marks ALL currently unpaid valid transaction items (including today) as paid (`isPaidToVendor = true`).
+     */
+    suspend fun markAllUnpaidAsPaid(
+        nowMillis: Long = System.currentTimeMillis()
+    ): HistoricalPaidCleanupResult = withContext(Dispatchers.IO) {
+        val todayStr = DailyClosingHelper.todayDateString(nowMillis)
+        val targetItems = dao.getAllUnpaidSoldItemsDirect()
+        if (targetItems.isEmpty()) {
+            return@withContext HistoricalPaidCleanupResult(
+                markedItemsCount = 0,
+                affectedTransactionIds = emptySet(),
+                affectedSellerIds = emptySet()
+            )
+        }
+        val batchId = "ALL-PAID-$todayStr-$nowMillis"
+        dao.markAllUnpaidItemsAsPaid(batchId)
         HistoricalPaidCleanupResult(
             markedItemsCount = targetItems.size,
             affectedTransactionIds = targetItems.map { it.transactionId }.toSet(),
@@ -2801,7 +3006,9 @@ data class FinancialData(
         vendors: List<com.example.data.firebase.CloudVendorCatalogRecord>,
         currentDeviceId: String,
         ignoreSourceDeviceCheck: Boolean = false,
-        authoritativeCloudProductIds: Set<String> = emptySet()
+        authoritativeCloudProductIds: Set<String> = emptySet(),
+        ignoredVendorCodes: Set<String> = emptySet(),
+        ignoredSellerNames: Set<String> = emptySet()
     ): Int = withContext(Dispatchers.IO) {
         cloudMergeMutex.lock()
         try {
@@ -2817,10 +3024,15 @@ data class FinancialData(
 
             for (cv in vendors) {
                 val cleanCode = cv.vendorCode.trim().uppercase()
+                val normName = cv.sellerName.trim().lowercase()
+                // Skip locally-deleted (tombstoned) sellers so stale cloud docs never resurrect them
+                if (cleanCode in ignoredVendorCodes || (normName.isNotEmpty() && normName in ignoredSellerNames)) {
+                    continue
+                }
                 val parsedStatus = runCatching { SellerStatus.valueOf(cv.sellerStatus.uppercase()) }
                     .getOrDefault(SellerStatus.AKTIF)
 
-                val matchedSeller = sellerByCode[cleanCode] ?: sellerByName[cv.sellerName.trim().lowercase()]
+                val matchedSeller = sellerByCode[cleanCode] ?: sellerByName[normName]
                 // Only skip self-echo when this vendor already exists locally; always restore missing vendors
                 // (e.g. after app update, legacy cache cleanup, or re-login on the same phone).
                 if (!ignoreSourceDeviceCheck && matchedSeller != null &&
@@ -3245,13 +3457,19 @@ data class FinancialData(
     }
 
     suspend fun mergeCloudTransactions(
-        transactions: List<com.example.data.firebase.CloudTransactionRecord>
+        transactions: List<com.example.data.firebase.CloudTransactionRecord>,
+        ignoredVendorCodes: Set<String> = emptySet(),
+        ignoredSellerNames: Set<String> = emptySet(),
+        ignoredTransactionNumbers: Set<String> = emptySet()
     ): Int = mergeCloudFinancialData(
-        com.example.data.firebase.CloudFinancialBundle(
+        bundle = com.example.data.firebase.CloudFinancialBundle(
             transactions = transactions,
             expenses = emptyList(),
             settlements = emptyList()
-        )
+        ),
+        ignoredVendorCodes = ignoredVendorCodes,
+        ignoredSellerNames = ignoredSellerNames,
+        ignoredTransactionNumbers = ignoredTransactionNumbers
     )
 
     suspend fun mergeCloudExpenses(
@@ -3265,22 +3483,29 @@ data class FinancialData(
     )
 
     suspend fun mergeCloudSettlements(
-        settlements: List<com.example.data.firebase.CloudSettlementRecord>
+        settlements: List<com.example.data.firebase.CloudSettlementRecord>,
+        ignoredVendorCodes: Set<String> = emptySet(),
+        ignoredSellerNames: Set<String> = emptySet()
     ): Int = mergeCloudFinancialData(
-        com.example.data.firebase.CloudFinancialBundle(
+        bundle = com.example.data.firebase.CloudFinancialBundle(
             transactions = emptyList(),
             expenses = emptyList(),
             settlements = settlements
-        )
+        ),
+        ignoredVendorCodes = ignoredVendorCodes,
+        ignoredSellerNames = ignoredSellerNames
     )
 
     /**
      * Merges financial records pulled from Firebase Firestore into local Room DB without duplicating
-     * existing records. Ensures opening the app on a brand-new device or companion phone restores
-     * and live-updates chronological sales transactions, operating expenses, and seller settlements.
+     * existing records. Skips tombstoned (locally deleted) sellers and transactions so stale cloud
+     * docs can never resurrect deleted suppliers or unpaid balances.
      */
     suspend fun mergeCloudFinancialData(
-        bundle: com.example.data.firebase.CloudFinancialBundle
+        bundle: com.example.data.firebase.CloudFinancialBundle,
+        ignoredVendorCodes: Set<String> = emptySet(),
+        ignoredSellerNames: Set<String> = emptySet(),
+        ignoredTransactionNumbers: Set<String> = emptySet()
     ): Int = withContext(Dispatchers.IO) {
         cloudMergeMutex.lock()
         try {
@@ -3292,14 +3517,16 @@ data class FinancialData(
                 .toMutableMap()
             val sellerByName = sellers.associateBy { it.name.trim().lowercase() }.toMutableMap()
 
-            suspend fun resolveOrCreateSellerId(sellerName: String, vendorCode: String = ""): Long {
+            suspend fun resolveOrCreateSellerId(sellerName: String, vendorCode: String = ""): Long? {
                 val cleanCode = vendorCode.trim().uppercase()
                 if (cleanCode.isNotBlank()) {
                     sellerByCode[cleanCode]?.let { return it.id }
+                    if (cleanCode in ignoredVendorCodes) return null
                 }
                 val cleanName = sellerName.trim().ifEmpty { "Penyetor" }
                 val normName = cleanName.lowercase()
                 sellerByName[normName]?.let { return it.id }
+                if (normName in ignoredSellerNames) return null
 
                 val newSeller = Seller(
                     name = cleanName,
@@ -3328,8 +3555,16 @@ data class FinancialData(
                 .toMutableMap()
 
             for (cloudTrx in bundle.transactions.sortedBy { it.timestampMillis }) {
-                val existing = existingTrxByNumber[cloudTrx.transactionNumber.trim()]
+                val cleanTrxNum = cloudTrx.transactionNumber.trim()
+                if (cleanTrxNum in ignoredTransactionNumbers) continue
+                val existing = existingTrxByNumber[cleanTrxNum]
                 if (existing == null) {
+                    val resolvedItemsWithSeller = cloudTrx.items.mapNotNull { ci ->
+                        val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName) ?: return@mapNotNull null
+                        ci to resolvedSellerId
+                    }
+                    // If every item belonged to deleted/tombstoned sellers, skip inserting the ghost transaction
+                    if (cloudTrx.items.isNotEmpty() && resolvedItemsWithSeller.isEmpty()) continue
                     val insertedTrxId = dao.insertTransaction(
                         LapakTransaction(
                             transactionNumber = cloudTrx.transactionNumber,
@@ -3345,9 +3580,8 @@ data class FinancialData(
                             cancellationReason = cloudTrx.cancellationReason.ifBlank { null }
                         )
                     )
-                    if (cloudTrx.items.isNotEmpty()) {
-                        val localItems = cloudTrx.items.map { ci ->
-                            val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName)
+                    if (resolvedItemsWithSeller.isNotEmpty()) {
+                        val localItems = resolvedItemsWithSeller.map { (ci, resolvedSellerId) ->
                             val resolvedProductId = productIdBySellerAndName[
                                 resolvedSellerId to ci.productName.trim().lowercase()
                             ] ?: 0L
@@ -3446,7 +3680,7 @@ data class FinancialData(
                         }
                         val newCloudItems = cloudTrx.items.mapIndexedNotNull { idx, ci ->
                             if (idx in matchedCloudIndices) return@mapIndexedNotNull null
-                            val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName)
+                            val resolvedSellerId = resolveOrCreateSellerId(ci.sellerName) ?: return@mapIndexedNotNull null
                             val resolvedProductId = ci.productId.takeIf { it > 0L }
                                 ?: productIdBySellerAndName[resolvedSellerId to ci.productName.trim().lowercase()]
                                 ?: 0L
@@ -3503,7 +3737,7 @@ data class FinancialData(
                 .toMutableSet()
 
             for (cloudPay in bundle.settlements.sortedBy { it.paymentDateMillis }) {
-                val resolvedSellerId = resolveOrCreateSellerId(cloudPay.sellerName, cloudPay.vendorCode)
+                val resolvedSellerId = resolveOrCreateSellerId(cloudPay.sellerName, cloudPay.vendorCode) ?: continue
                 val key = "${cloudPay.paymentDateMillis}|$resolvedSellerId|${cloudPay.amount.toLong()}"
                 if (existingPaymentKeys.add(key)) {
                     dao.insertPayment(

@@ -77,6 +77,23 @@ fun ProductsScreen(
     var editStockTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var editTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
     var deleteTargetProduct by remember { mutableStateOf<ProductDetailItem?>(null) }
+    var showReadyStockDialog by remember { mutableStateOf(false) }
+    var showStockTemplateDialog by remember { mutableStateOf(false) }
+    var yesterdaySourceLabel by remember { mutableStateOf("") }
+    var yesterdayTemplateItems by remember { mutableStateOf<List<com.example.util.StockTemplateItem>>(emptyList()) }
+    var isLoadingYesterdayTemplate by remember { mutableStateOf(false) }
+    var savedTemplates by remember { mutableStateOf<List<com.example.util.SavedStockTemplate>>(emptyList()) }
+    var isApplyingTemplate by remember { mutableStateOf(false) }
+
+    // Automatically snapshot today's ready stock so tomorrow always has yesterday's template available
+    val readySignature = remember(products) {
+        products.filter { it.currentStock > 0 }.joinToString(",") { "${it.product.id}:${it.currentStock}" }
+    }
+    LaunchedEffect(readySignature) {
+        if (readySignature.isNotEmpty()) {
+            viewModel.snapshotTodayReadyStockIfPresent()
+        }
+    }
 
     val categories = remember(products) {
         listOf("Semua") + products.map { it.product.category }.distinct()
@@ -107,24 +124,6 @@ fun ProductsScreen(
                 roleBadgeIsOwner = isOwner,
                 onRoleBadgeClick = { viewModel.openRoleSwitchDialog() }
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showAddProductDialog = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .padding(bottom = if (cartTotalItems > 0) 68.dp else 0.dp)
-                    .size(52.dp)
-                    .testTag("add_product_fab")
-            ) {
-                Icon(
-                    Icons.Default.Add,
-                    contentDescription = AppStrings.get("prod_add_new", lang),
-                    modifier = Modifier.size(26.dp)
-                )
-            }
         },
         modifier = modifier
     ) { paddingValues ->
@@ -179,7 +178,7 @@ fun ProductsScreen(
                                 Spacer(Modifier.width(9.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Promo Pelanggan",
+                                        text = "Promo Poster",
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold,
                                         color = lapakColors.omzetCardAccent,
@@ -250,29 +249,112 @@ fun ProductsScreen(
                     }
                 }
 
-                // Search Bar
+                // Search Bar + Non-overlapping Add Product Button (placed safely away from + Ke Kasir!)
                 item {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text(AppStrings.get("prod_search_hint", lang)) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Default.Clear, contentDescription = "Bersihkan")
-                                }
-                            }
-                        },
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedBorderColor = lapakColors.cardBorder
-                        ),
-                        singleLine = true
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text(AppStrings.get("prod_search_hint", lang), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Default.Clear, contentDescription = "Bersihkan")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surface,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                                unfocusedBorderColor = lapakColors.cardBorder
+                            ),
+                            singleLine = true
+                        )
+
+                        Button(
+                            onClick = { showAddProductDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier
+                                .size(54.dp)
+                                .testTag("add_product_fab")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = AppStrings.get("prod_add_new", lang),
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Quick Stock Tools Row: Ringkasan Stok Ready (2 pilihan) & Template Stok Kemarin
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showReadyStockDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_open_ready_stock_summary")
+                        ) {
+                            Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Stok Ready (${products.sumOf { it.currentStock }})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                savedTemplates = viewModel.getSavedStockTemplates()
+                                isLoadingYesterdayTemplate = true
+                                showStockTemplateDialog = true
+                                viewModel.loadYesterdayReadyStockTemplate { label, list ->
+                                    yesterdaySourceLabel = label
+                                    yesterdayTemplateItems = list
+                                    isLoadingYesterdayTemplate = false
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_open_stock_template")
+                        ) {
+                            Icon(Icons.Default.PlaylistAddCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Template Stok",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 // Category Chips
@@ -486,6 +568,48 @@ fun ProductsScreen(
             viewModel = viewModel,
             lang = lang,
             onDismiss = { showShareDialog = false }
+        )
+    }
+
+    // Ringkasan Stok Ready (2 Pilihan: Nama Produk & Total Keseluruhan)
+    if (showReadyStockDialog) {
+        ReadyStockSummaryDialog(
+            products = products,
+            showMonetaryValues = isOwner || appSettings.cashierShowOmzet,
+            onCopyText = { text -> viewModel.copyToClipboard(context, text) },
+            onDismiss = { showReadyStockDialog = false }
+        )
+    }
+
+    // Template Stok Ready Kemarin & Template Tersimpan
+    if (showStockTemplateDialog) {
+        StockTemplateDialog(
+            currentProducts = products,
+            yesterdaySourceLabel = yesterdaySourceLabel,
+            yesterdayItems = yesterdayTemplateItems,
+            isLoadingYesterday = isLoadingYesterdayTemplate,
+            savedTemplates = savedTemplates,
+            isApplying = isApplyingTemplate,
+            onSaveCurrentAsTemplate = { name ->
+                viewModel.saveCurrentReadyStockAsTemplate(name) { ok, msg ->
+                    savedTemplates = viewModel.getSavedStockTemplates()
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDeleteTemplate = { tplId ->
+                viewModel.deleteSavedStockTemplate(tplId)
+                savedTemplates = viewModel.getSavedStockTemplates()
+                Toast.makeText(context, "Template dihapus", Toast.LENGTH_SHORT).show()
+            },
+            onApplyItems = { items, replaceExact, label ->
+                isApplyingTemplate = true
+                viewModel.applyStockTemplate(items, replaceExact, label) { ok, msg ->
+                    isApplyingTemplate = false
+                    if (ok) showStockTemplateDialog = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { if (!isApplyingTemplate) showStockTemplateDialog = false }
         )
     }
 
