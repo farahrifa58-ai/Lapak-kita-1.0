@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,6 +40,7 @@ import java.util.*
 
 import com.example.util.ReceiptPrinter
 import com.example.util.SellerPaymentReceiptImageGenerator
+import com.example.util.rememberPhoneContactPickerLauncher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -2569,6 +2571,17 @@ fun EditSellerDialog(
     var ewalletHolder by remember(seller.id, seller.ewalletHolder) { mutableStateOf(seller.ewalletHolder) }
     var showPaymentFields by remember(seller.id) { mutableStateOf(seller.hasAnyPaymentAccount()) }
     var error by remember(seller.id) { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val pickContact = rememberPhoneContactPickerLauncher(
+        onContactPicked = { picked ->
+            wa = picked.phoneNumber
+            val label = if (picked.displayName.isNotBlank()) "${picked.displayName} (${picked.phoneNumber})" else picked.phoneNumber
+            Toast.makeText(context, "Nomor diambil: $label", Toast.LENGTH_SHORT).show()
+        },
+        onError = { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2590,10 +2603,37 @@ fun EditSellerDialog(
                     onValueChange = { wa = it.filter { c -> c.isDigit() || c == '+' } },
                     label = { Text("Nomor WhatsApp *") },
                     placeholder = { Text("08123456789") },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = pickContact,
+                            modifier = Modifier.testTag("edit_seller_pick_contact_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Contacts,
+                                contentDescription = "Pilih dari Kontak HP",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
                 )
-                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = pickContact,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("edit_seller_pick_contact_text_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Contacts,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ambil dari Kontak HP", style = MaterialTheme.typography.labelLarge)
+                }
+                Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
                     value = address,
                     onValueChange = { address = it },

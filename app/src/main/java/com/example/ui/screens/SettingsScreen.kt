@@ -76,6 +76,7 @@ fun SettingsScreen(
     val lastCloudSyncAt by viewModel.lastCloudSyncAt.collectAsState()
     val isOnline by viewModel.isOnline.collectAsState()
     val pendingSync by viewModel.pendingSync.collectAsState()
+    val autoBackupEnabled by viewModel.autoBackupEnabled.collectAsState()
     val connectedDevicesCount by viewModel.connectedDevicesCount.collectAsState()
     val isOwner by viewModel.isOwner.collectAsState()
     val isCloudLoaded by viewModel.isCloudLoaded.collectAsState()
@@ -220,6 +221,7 @@ fun SettingsScreen(
     var isDeletingSellersBulk by remember { mutableStateOf(false) }
     var showConfirmPushLocalAuthoritative by remember { mutableStateOf(false) }
     var showConfirmMarkAllPaid by remember { mutableStateOf(false) }
+    var showConfirmClearFirestoreData by remember { mutableStateOf(false) }
     val needsSyncBaselineChoice by viewModel.needsSyncBaselineChoice.collectAsState()
 
     val signedInEmail = remember(viewModel.currentUserId) {
@@ -623,6 +625,7 @@ fun SettingsScreen(
                     item {
                         val shortTimeFmt = remember { SimpleDateFormat("HH:mm", Locale("id", "ID")) }
                         val cloudSyncRowLabel = when {
+                            !autoBackupEnabled -> if (pendingSync) "Auto Backup OFF • Belum dibackup" else "Auto Backup OFF • Mode lokal"
                             !isOnline -> "Offline • Data tersimpan lokal"
                             pendingSync -> "Menyinkronkan ke HP lain..."
                             lastCloudSyncAt != null -> "Tersinkron: ${shortTimeFmt.format(Date(lastCloudSyncAt!!))}"
@@ -1034,8 +1037,18 @@ fun SettingsScreen(
                                     isSyncingCloud = isSyncingCloud,
                                     isOnline = isOnline,
                                     pendingSync = pendingSync,
+                                    autoBackupEnabled = autoBackupEnabled,
                                     lastCloudSyncAt = lastCloudSyncAt,
                                     syncTimeFormatter = syncTimeFormatter,
+                                    onToggleAutoBackup = { enabled ->
+                                        viewModel.setAutoBackupEnabled(enabled)
+                                        val msg = if (enabled) {
+                                            "Auto Backup Firestore diaktifkan."
+                                        } else {
+                                            "Auto Backup dimatikan. Data tetap tersimpan lokal."
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    },
                                     onSyncNowClick = {
                                         viewModel.flushPendingCloudBackup { _, msg ->
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -1057,6 +1070,9 @@ fun SettingsScreen(
                                     } else null,
                                     onMarkAllUnpaidPaidClick = if (isOwner) {
                                         { showConfirmMarkAllPaid = true }
+                                    } else null,
+                                    onClearAllFirestoreDataClick = if (isOwner) {
+                                        { showConfirmClearFirestoreData = true }
                                     } else null,
                                     onSignOutClick = {
                                         onSignedOut()
@@ -1468,6 +1484,43 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showConfirmMarkAllPaid = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showConfirmClearFirestoreData) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClearFirestoreData = false },
+            icon = {
+                Icon(Icons.Default.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            },
+            title = { Text("Hapus Semua File Backup di Firestore?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Semua data simpanan otomatis di Firestore (penyetor, produk, transaksi, biaya, pembayaran & arsip tutup buku) akan dihapus permanen.\n\nData di HP ini dan file cadangan Google Drive TIDAK ikut terhapus. Fitur Auto Backup tetap ada dan hanya dijeda sementara (bisa diaktifkan lagi kapan saja setelah data rapi).",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    onClick = {
+                        showConfirmClearFirestoreData = false
+                        viewModel.clearAllCloudAutoBackupData { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) {
+                    Text("Ya, Hapus Data Cloud", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmClearFirestoreData = false }) {
                     Text("Batal")
                 }
             }

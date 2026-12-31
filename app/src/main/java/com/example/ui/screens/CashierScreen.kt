@@ -26,12 +26,14 @@ import androidx.compose.ui.unit.sp
 import com.example.data.repository.CartItem
 import com.example.data.repository.ProductDetailItem
 import com.example.i18n.AppStrings
+import com.example.ui.components.CashierBundleDialog
 import com.example.ui.components.HeaderActionIconButton
 import com.example.ui.components.LapakTopHeader
 import com.example.ui.components.ReceiptCustomerDialog
 import com.example.ui.components.SelectSellerLotDialog
 import com.example.ui.theme.LocalLapakColors
 import com.example.ui.viewmodel.LapakViewModel
+import com.example.util.BundlePreset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,6 +46,7 @@ fun CashierScreen(
     val lang by viewModel.currentLanguage.collectAsState()
     val shopProfile by viewModel.shopProfile.collectAsState()
     val cart by viewModel.cart.collectAsState()
+    val activeCartBundle by viewModel.activeCartBundle.collectAsState()
     val cashReceivedText by viewModel.cashReceivedText.collectAsState()
     val paymentMethod by viewModel.paymentMethod.collectAsState()
     val lastCompletedTrx by viewModel.lastCompletedTransaction.collectAsState()
@@ -54,6 +57,9 @@ fun CashierScreen(
     var searchQuery by remember { mutableStateOf("") }
     var matchingMultipleSellers by remember { mutableStateOf<List<ProductDetailItem>?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
+    var showBundleDialog by remember { mutableStateOf(false) }
+    var bundleDialogInitialTab by remember { mutableStateOf(0) }
+    var savedBundlePresets by remember { mutableStateOf<List<BundlePreset>>(emptyList()) }
 
     LaunchedEffect(cartWarning) {
         if (!cartWarning.isNullOrBlank()) {
@@ -62,7 +68,13 @@ fun CashierScreen(
         }
     }
 
-    val totalAmount = remember(cart) { cart.sumOf { it.subtotal } }
+    val normalTotal = remember(cart) { cart.sumOf { it.subtotal } }
+    val totalAmount = remember(cart, activeCartBundle) {
+        viewModel.calculateEffectiveCartTotal(cart, activeCartBundle)
+    }
+    val bundleDiscount = remember(normalTotal, totalAmount) {
+        (normalTotal - totalAmount).coerceAtLeast(0.0)
+    }
     val cashReceived = remember(cashReceivedText, totalAmount) {
         cashReceivedText.toDoubleOrNull() ?: totalAmount
     }
@@ -279,6 +291,111 @@ fun CashierScreen(
                 }
             }
 
+            // Bundling / Paket Harga Button or Active Bundle Banner
+            item {
+                val activeBundle = activeCartBundle
+                if (activeBundle != null) {
+                    Surface(
+                        color = lapakColors.omzetCardBg,
+                        border = BorderStroke(1.dp, lapakColors.omzetCardBorder),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("active_bundle_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Default.LocalOffer,
+                                    contentDescription = null,
+                                    tint = lapakColors.omzetCardAccent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = activeBundle.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = lapakColors.omzetCardAccent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (bundleDiscount > 0.0) {
+                                            "Hemat ${LapakViewModel.formatRupiah(bundleDiscount)} • Bebas biaya lapak (100% penyetor)"
+                                        } else {
+                                            "Bebas biaya lapak • 100% hak penyetor"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        savedBundlePresets = viewModel.getSavedBundlePresets()
+                                        bundleDialogInitialTab = 0
+                                        showBundleDialog = true
+                                    }
+                                ) {
+                                    Text("Ubah", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { viewModel.clearCartBundle() }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Hapus Bundling",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                savedBundlePresets = viewModel.getSavedBundlePresets()
+                                bundleDialogInitialTab = if (cart.isNotEmpty()) 0 else 1
+                                showBundleDialog = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_open_bundling")
+                        ) {
+                            Icon(Icons.Default.LocalOffer, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (cart.isNotEmpty()) "Atur Harga Bundling / Paket" else "Paket Bundling Tersimpan",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
             // Payment Section
             if (cart.isNotEmpty()) {
                 item {
@@ -446,6 +563,39 @@ fun CashierScreen(
                 matchingMultipleSellers = null
             },
             onDismiss = { matchingMultipleSellers = null }
+        )
+    }
+
+    if (showBundleDialog) {
+        CashierBundleDialog(
+            cart = cart,
+            activeBundle = activeCartBundle,
+            savedPresets = savedBundlePresets,
+            initialTab = bundleDialogInitialTab,
+            onApplyBundle = { config, saveAsPreset ->
+                viewModel.applyCartBundle(config, saveAsPreset)
+                val msg = if (saveAsPreset) {
+                    "Bundling diterapkan & disimpan ke preset!"
+                } else {
+                    "Harga bundling berhasil diterapkan!"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            },
+            onClearBundle = {
+                viewModel.clearCartBundle()
+                Toast.makeText(context, "Bundling dihapus.", Toast.LENGTH_SHORT).show()
+            },
+            onApplyPreset = { preset ->
+                val err = viewModel.applySavedBundlePreset(preset)
+                if (err == null) {
+                    Toast.makeText(context, "Paket \"${preset.name}\" ditambahkan ke kasir!", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDeletePreset = { id ->
+                viewModel.deleteBundlePreset(id)
+                savedBundlePresets = viewModel.getSavedBundlePresets()
+            },
+            onDismiss = { showBundleDialog = false }
         )
     }
 

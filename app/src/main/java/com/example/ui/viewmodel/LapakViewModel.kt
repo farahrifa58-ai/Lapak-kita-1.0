@@ -17,6 +17,9 @@ import com.example.data.firebase.VendorSyncRepository
 import com.example.data.model.*
 import com.example.data.repository.*
 import com.example.i18n.AppStrings
+import com.example.util.BundlePreset
+import com.example.util.BundlePresetItem
+import com.example.util.BundlePresetStorage
 import com.example.util.OwnerNotificationHelper
 import com.example.util.OwnerNotificationPrefs
 import com.example.util.OwnerSaleMonitorService
@@ -180,11 +183,13 @@ class LapakViewModel(
         _isSyncingCloud.value = false
         _lastCloudSyncAt.value = null
         _pendingSync.value = false
+        _autoBackupEnabled.value = true
         _cartWarningMessage.value = null
         _timeframe.value = "TODAY"
         _financialPeriodFilter.value = FinancialPeriodFilter()
         _isSyncingFinancials.value = false
         _cart.value = emptyList()
+        _activeCartBundle.value = null
         _cashReceivedText.value = ""
         _paymentMethod.value = "Tunai"
         _lastCompletedTransaction.value = null
@@ -302,6 +307,11 @@ class LapakViewModel(
     )
     val pendingSync: StateFlow<Boolean> = _pendingSync.asStateFlow()
 
+    private val _autoBackupEnabled = MutableStateFlow(
+        licenseStorage.isAutoBackupEnabled(currentUserId)
+    )
+    val autoBackupEnabled: StateFlow<Boolean> = _autoBackupEnabled.asStateFlow()
+
     private val _isRestoringFromCloud = MutableStateFlow(false)
     val isRestoringFromCloud: StateFlow<Boolean> = _isRestoringFromCloud.asStateFlow()
 
@@ -320,9 +330,20 @@ class LapakViewModel(
         licenseStorage.setPendingCloudSync(currentUserId, true)
     }
 
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        _autoBackupEnabled.value = enabled
+        licenseStorage.setAutoBackupEnabled(currentUserId, enabled)
+        if (!enabled) {
+            debouncedBackupJob?.cancel()
+            debouncedBackupJob = null
+        } else if (_pendingSync.value && _isOnline.value && canWriteToCloud()) {
+            flushPendingCloudBackup()
+        }
+    }
+
     fun onNetworkConnectivityChanged(isConnected: Boolean) {
         _isOnline.value = isConnected
-        if (isConnected && canWriteToCloud() && _pendingSync.value) {
+        if (isConnected && _autoBackupEnabled.value && canWriteToCloud() && _pendingSync.value) {
             flushPendingCloudBackup()
         }
     }
@@ -330,14 +351,15 @@ class LapakViewModel(
     /**
      * Coalesces rapid local edits into a fast real-time push to private Firestore `users/{uid}/...`
      * so the companion phone (Owner <-> Kasir on 1 email) updates within ~0.5s.
+     * Skipped when the user disables Auto Backup (changes stay flagged as pending for manual backup).
      */
     private fun scheduleAutoFirestoreBackup(delayMs: Long = 500L) {
         markPendingCloudSync()
-        if (!canWriteToCloud() || !_isOnline.value) return
+        if (!_autoBackupEnabled.value || !canWriteToCloud() || !_isOnline.value) return
         debouncedBackupJob?.cancel()
         val job = viewModelScope.launch(Dispatchers.IO) {
             delay(delayMs)
-            if (isActiveAuthenticatedSession() && _isOnline.value && _pendingSync.value) {
+            if (isActiveAuthenticatedSession() && _autoBackupEnabled.value && _isOnline.value && _pendingSync.value) {
                 flushPendingCloudBackup()
             }
         }
@@ -363,6 +385,15 @@ class LapakViewModel(
         if (!canWriteToCloud()) {
             markPendingCloudSync()
             onComplete?.invoke(false, "Menunggu database lokal siap...")
+            return
+        }
+        val needsOverwrite = appContext?.let {
+            SyncDeletionPrefs.isPendingCloudOverwrite(it, currentUserId)
+        } == true
+        if (needsOverwrite) {
+            pushLocalAsAuthoritativeCloudSnapshot { ok, msg ->
+                onComplete?.invoke(ok, msg)
+            }
             return
         }
         if (!flushSyncInProgress.compareAndSet(false, true)) {
@@ -1243,11 +1274,23 @@ class LapakViewModel(
                 SyncDeletionPrefs.isRealtimePullApproved(it, currentUserId)
             } ?: true
 
-            if (!hasLocalData || approved) {
+            val pendingOverwrite = appContext?.let {
+                SyncDeletionPrefs.isPendingCloudOverwrite(it, currentUserId)
+            } ?: false
+
+            if (pendingOverwrite) {
+                _needsSyncBaselineChoice.value = true
+                if (_autoBackupEnabled.value && _isOnline.value && isActiveAuthenticatedSession()) {
+                    pushLocalAsAuthoritativeCloudSnapshot { _, _ -> }
+                } else {
+                    _webSyncNotification.value =
+                        "Sinkronisasi lama dari Firestore dijeda agar data Google Drive / HP ini tidak tertimpa."
+                }
+            } else if (!hasLocalData || approved) {
                 appContext?.let { SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true) }
                 _needsSyncBaselineChoice.value = false
                 startRealtimeTwoDeviceSyncListeners()
-                if (_pendingSync.value && _isOnline.value && isActiveAuthenticatedSession()) {
+                if (_autoBackupEnabled.value && _pendingSync.value && _isOnline.value && isActiveAuthenticatedSession()) {
                     flushPendingCloudBackup()
                 }
             } else {
@@ -1259,6 +1302,14 @@ class LapakViewModel(
             startOperationalCycleWatcher()
         }
         trackBackgroundJob(startupJob)
+    }
+
+    private fun stopRealtimeTwoDeviceSyncListeners() {
+        realtimeListenersStarted.set(false)
+        synchronized(jobsLock) {
+            listenerJobs.forEach { it.cancel() }
+            listenerJobs.clear()
+        }
     }
 
     /**
@@ -1446,10 +1497,14 @@ class LapakViewModel(
         }
         viewModelScope.launch(Dispatchers.IO) {
             _isSyncingCloud.value = true
+            debouncedBackupJob?.cancel()
+            debouncedBackupJob = null
+            stopRealtimeTwoDeviceSyncListeners()
             try {
                 repository.ensureAllSellersHaveVendorCodes()
                 val sellers = repository.allSellers.first()
                 val finSnap = repository.getFinancialSyncSnapshot()
+                val archives = repository.allDailyClosingArchives.first()
 
                 val keepVendorCodes = sellers.map { it.vendorCode.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
                 val keepTrxDocIds = finSnap.transactions.map {
@@ -1461,14 +1516,16 @@ class LapakViewModel(
                 val keepPayDocIds = finSnap.payments.map {
                     financialSyncRepository.buildSettlementDocId(it)
                 }.toSet()
+                val keepClosingDates = archives.map { it.closingDate }.filter { it.isNotBlank() }.toSet()
 
-                // 1. Delete stale docs from Firestore FIRST so nothing old ever leaks back
+                // 1. Delete stale docs from Firestore FIRST (including daily_closings) so nothing old ever leaks back
                 val delRes = financialSyncRepository.deleteStaleCloudDocsNotIn(
                     expectedUid = currentUserId,
                     keepVendorCodes = keepVendorCodes,
                     keepTransactionDocIds = keepTrxDocIds,
                     keepExpenseDocIds = keepExpDocIds,
-                    keepSettlementDocIds = keepPayDocIds
+                    keepSettlementDocIds = keepPayDocIds,
+                    keepDailyClosingDates = keepClosingDates
                 )
                 val deletedCount = delRes.getOrDefault(0)
 
@@ -1512,11 +1569,12 @@ class LapakViewModel(
                         hadFailure = true
                     }
                 }
-                val archives = repository.allDailyClosingArchives.first()
                 for (archive in archives) {
                     if (!isActiveAuthenticatedSession()) return@launch
                     val items = LapakRepository.decodeClosingItemsJson(archive.itemsBreakdownJson)
-                    financialSyncRepository.syncDailyClosingToFirestore(archive, items, expectedUid = currentUserId)
+                    if (financialSyncRepository.syncDailyClosingToFirestore(archive, items, expectedUid = currentUserId).isFailure) {
+                        hadFailure = true
+                    }
                 }
                 val profile = repository.shopProfile.first()
                 financialSyncRepository.syncBusinessNameToFirestore(
@@ -1525,12 +1583,21 @@ class LapakViewModel(
                 )
                 financialSyncRepository.syncUserSettingsToFirestore(repository.appSettings.first(), expectedUid = currentUserId)
 
-                appContext?.let {
-                    SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true)
+                if (!hadFailure) {
+                    appContext?.let {
+                        SyncDeletionPrefs.setPendingCloudOverwrite(it, currentUserId, false)
+                        SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true)
+                    }
+                    _needsSyncBaselineChoice.value = false
+                    markCloudSyncedNow()
+                    startRealtimeTwoDeviceSyncListeners()
+                } else {
+                    appContext?.let {
+                        SyncDeletionPrefs.setPendingCloudOverwrite(it, currentUserId, true)
+                        SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, false)
+                    }
+                    _needsSyncBaselineChoice.value = true
                 }
-                _needsSyncBaselineChoice.value = false
-                markCloudSyncedNow()
-                startRealtimeTwoDeviceSyncListeners()
 
                 val msg = if (hadFailure) {
                     "Sebagian data lama gagal dihapus. Pastikan internet stabil lalu ulangi."
@@ -1551,8 +1618,80 @@ class LapakViewModel(
         }
     }
 
+    /**
+     * Deletes all auto-saved backup data stored in Firestore (`vendors`, `transactions`,
+     * `expenses`, `settlements`, `daily_closings`) WITHOUT deleting local phone data,
+     * Google Drive backups, or removing the Auto Backup feature.
+     * Temporarily pauses Auto Backup & real-time pull listeners so clean local / Drive data
+     * is never overwritten by stale cloud snapshots.
+     */
+    fun clearAllCloudAutoBackupData(onComplete: (Boolean, String) -> Unit) {
+        if (!isOwner.value) {
+            onComplete(false, "Hanya Owner yang dapat menghapus data backup di Firestore.")
+            return
+        }
+        if (!isActiveAuthenticatedSession()) {
+            onComplete(false, "Sesi akun tidak aktif.")
+            return
+        }
+        if (!_isOnline.value) {
+            onComplete(false, "Koneksi internet diperlukan untuk menghapus data backup di Firestore.")
+            return
+        }
+        if (!flushSyncInProgress.compareAndSet(false, true)) {
+            onComplete(false, "Sinkronisasi lain sedang berjalan. Tunggu sebentar lalu coba lagi.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSyncingCloud.value = true
+            debouncedBackupJob?.cancel()
+            debouncedBackupJob = null
+            stopRealtimeTwoDeviceSyncListeners()
+            try {
+                val res = financialSyncRepository.deleteAllCloudAutoBackupData(currentUserId)
+                if (res.isSuccess) {
+                    val deletedCount = res.getOrDefault(0)
+                    _autoBackupEnabled.value = false
+                    licenseStorage.setAutoBackupEnabled(currentUserId, false)
+                    _lastCloudSyncAt.value = null
+                    licenseStorage.clearLastCloudSyncAt(currentUserId)
+                    markPendingCloudSync()
+                    appContext?.let { ctx ->
+                        SyncDeletionPrefs.clearAllTombstonesForUid(ctx, currentUserId)
+                        SyncDeletionPrefs.setPendingCloudOverwrite(ctx, currentUserId, true)
+                        SyncDeletionPrefs.setRealtimePullApproved(ctx, currentUserId, false)
+                    }
+                    _needsSyncBaselineChoice.value = true
+                    withContext(Dispatchers.Main) {
+                        onComplete(
+                            true,
+                            "$deletedCount data backup otomatis di Firestore berhasil dihapus. Auto Backup dijeda sementara (bisa diaktifkan lagi kapan saja)."
+                        )
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        onComplete(
+                            false,
+                            res.exceptionOrNull()?.message ?: "Gagal menghapus data backup di Firestore."
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    onComplete(false, e.message ?: "Gagal menghapus data backup di Firestore.")
+                }
+            } finally {
+                _isSyncingCloud.value = false
+                flushSyncInProgress.set(false)
+            }
+        }
+    }
+
     fun approvePullFromCloudAndStartSync(onComplete: (Boolean, String) -> Unit) {
         appContext?.let {
+            SyncDeletionPrefs.setPendingCloudOverwrite(it, currentUserId, false)
             SyncDeletionPrefs.setRealtimePullApproved(it, currentUserId, true)
         }
         _needsSyncBaselineChoice.value = false
@@ -2149,6 +2288,144 @@ class LapakViewModel(
     private val _paymentMethod = MutableStateFlow("Tunai")
     val paymentMethod: StateFlow<String> = _paymentMethod.asStateFlow()
 
+    // Persistent "Hanya ready stok" filter for Etalase Jualan (survives tab switches & app restarts)
+    private fun loadProductsOnlyInStockPref(): Boolean {
+        val ctx = appContext ?: return false
+        return ctx.getSharedPreferences("lapakkita_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean("products_only_in_stock_${currentUserId.ifBlank { "default" }}", false)
+    }
+
+    private val _productsOnlyInStock = MutableStateFlow(loadProductsOnlyInStockPref())
+    val productsOnlyInStock: StateFlow<Boolean> = _productsOnlyInStock.asStateFlow()
+
+    fun setProductsOnlyInStock(enabled: Boolean) {
+        _productsOnlyInStock.value = enabled
+        appContext?.getSharedPreferences("lapakkita_ui_prefs", Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putBoolean("products_only_in_stock_${currentUserId.ifBlank { "default" }}", enabled)
+            ?.apply()
+    }
+
+    // Cashier Bundling state (custom price & saved presets)
+    private val _activeCartBundle = MutableStateFlow<CartBundleConfig?>(null)
+    val activeCartBundle: StateFlow<CartBundleConfig?> = _activeCartBundle.asStateFlow()
+
+    private fun revalidateCartBundle(newCart: List<CartItem>) {
+        val bundle = _activeCartBundle.value ?: return
+        val remainingBundled = newCart.filter { it.product.id in bundle.bundledProductIds }
+        val normalTotal = remainingBundled.sumOf { it.subtotal }
+        if (remainingBundled.isEmpty() || bundle.bundlePrice > normalTotal) {
+            _activeCartBundle.value = null
+        }
+    }
+
+    fun applyCartBundle(config: CartBundleConfig, saveAsPreset: Boolean = false) {
+        val items = _cart.value
+        val bundledItems = items.filter { it.product.id in config.bundledProductIds }
+        val normalTotal = bundledItems.sumOf { it.subtotal }
+        if (bundledItems.isEmpty() || config.bundlePrice < 0.0 || config.bundlePrice > normalTotal) {
+            _cartWarningMessage.value = "Harga bundling tidak boleh melebihi harga normal paket."
+            return
+        }
+        _activeCartBundle.value = config.copy(discountMode = BundleDiscountMode.SELLER_100)
+        if (saveAsPreset) {
+            appContext?.let { ctx ->
+                val preset = BundlePreset(
+                    name = config.name.ifBlank { "Paket Bundling" },
+                    items = bundledItems.map {
+                        BundlePresetItem(
+                            productId = it.product.id,
+                            sellerId = it.seller.id,
+                            productName = it.product.name,
+                            sellerName = it.seller.name,
+                            quantity = it.quantity,
+                            unitPriceSnapshot = it.product.sellingPrice
+                        )
+                    },
+                    bundlePrice = config.bundlePrice,
+                    discountMode = config.discountMode.name
+                )
+                BundlePresetStorage.savePreset(ctx, currentUserId, preset)
+            }
+        }
+    }
+
+    fun clearCartBundle() {
+        _activeCartBundle.value = null
+    }
+
+    fun getSavedBundlePresets(): List<BundlePreset> {
+        val ctx = appContext ?: return emptyList()
+        return BundlePresetStorage.getPresets(ctx, currentUserId)
+    }
+
+    fun deleteBundlePreset(presetId: String) {
+        val ctx = appContext ?: return
+        BundlePresetStorage.deletePreset(ctx, currentUserId, presetId)
+    }
+
+    fun applySavedBundlePreset(preset: BundlePreset): String? {
+        val allProds = productsWithDetails.value
+        val missing = mutableListOf<String>()
+        val matched = mutableListOf<Triple<ProductDetailItem, StockLot, Int>>()
+        for (pi in preset.items) {
+            val found = allProds.firstOrNull {
+                it.product.id == pi.productId && it.seller.id == pi.sellerId
+            } ?: allProds.firstOrNull {
+                it.product.name.equals(pi.productName, ignoreCase = true) &&
+                    (pi.sellerName.isBlank() || it.seller.name.equals(pi.sellerName, ignoreCase = true))
+            }
+            if (found == null || found.currentStock < pi.quantity || found.activeLots.isEmpty()) {
+                missing.add(pi.productName)
+            } else {
+                matched.add(Triple(found, found.activeLots.first(), pi.quantity))
+            }
+        }
+        if (missing.isNotEmpty()) {
+            val msg = "Stok tidak cukup / produk tidak ada: ${missing.joinToString(", ")}"
+            _cartWarningMessage.value = msg
+            return msg
+        }
+        val bundleIds = mutableSetOf<Long>()
+        for ((detail, lot, qty) in matched) {
+            // Add/top up to required quantity for this preset
+            val existingQty = _cart.value.firstOrNull {
+                it.product.id == detail.product.id && it.seller.id == detail.seller.id
+            }?.quantity ?: 0
+            val need = qty - existingQty
+            if (need > 0) {
+                addToCart(detail.product, detail.seller, lot, need)
+            }
+            bundleIds.add(detail.product.id)
+        }
+        val mode = BundleDiscountMode.SELLER_100
+        applyCartBundle(
+            CartBundleConfig(
+                name = preset.name,
+                bundledProductIds = bundleIds,
+                bundlePrice = preset.bundlePrice,
+                discountMode = mode
+            ),
+            saveAsPreset = false
+        )
+        return null
+    }
+
+    fun calculateEffectiveCartTotal(
+        items: List<CartItem> = _cart.value,
+        bundle: CartBundleConfig? = _activeCartBundle.value
+    ): Double {
+        val normalTotal = items.sumOf { it.subtotal }
+        if (bundle == null) return normalTotal
+        val bundledItems = items.filter { it.product.id in bundle.bundledProductIds }
+        val normalBundledTotal = bundledItems.sumOf { it.subtotal }
+        return if (bundledItems.isNotEmpty() && bundle.bundlePrice >= 0.0 && bundle.bundlePrice <= normalBundledTotal) {
+            (normalTotal - (normalBundledTotal - bundle.bundlePrice)).coerceAtLeast(0.0)
+        } else {
+            normalTotal
+        }
+    }
+
     // Last completed transaction for receipt popup
     private val _lastCompletedTransaction = MutableStateFlow<LapakTransaction?>(null)
     val lastCompletedTransaction: StateFlow<LapakTransaction?> = _lastCompletedTransaction.asStateFlow()
@@ -2203,17 +2480,21 @@ class LapakViewModel(
         if (index >= 0) {
             currentList[index] = item.copy(quantity = newQty)
             _cart.value = currentList
+            revalidateCartBundle(currentList)
         }
     }
 
     fun removeFromCart(item: CartItem) {
-        _cart.value = _cart.value.filterNot {
+        val updated = _cart.value.filterNot {
             it.product.id == item.product.id && it.seller.id == item.seller.id
         }
+        _cart.value = updated
+        revalidateCartBundle(updated)
     }
 
     fun clearCart() {
         _cart.value = emptyList()
+        _activeCartBundle.value = null
         _cashReceivedText.value = ""
     }
 
@@ -2239,7 +2520,8 @@ class LapakViewModel(
             return
         }
 
-        val totalAmount = items.sumOf { it.subtotal }
+        val bundle = _activeCartBundle.value
+        val totalAmount = calculateEffectiveCartTotal(items, bundle)
         val method = _paymentMethod.value
         val cashInput = _cashReceivedText.value.toDoubleOrNull() ?: totalAmount
 
@@ -2253,7 +2535,8 @@ class LapakViewModel(
             val result = repository.checkout(
                 cartItems = items,
                 cashReceived = if (method == "Tunai") cashInput else totalAmount,
-                paymentMethod = method
+                paymentMethod = method,
+                bundleConfig = bundle
             )
 
             if (result.isSuccess) {
@@ -2859,10 +3142,36 @@ class LapakViewModel(
 
     fun importBackup(json: String, onDone: (Boolean, String) -> Unit) {
         viewModelScope.launch {
+            // 1. Pause Firestore real-time listeners & queued auto-backups BEFORE replacing local Room DB
+            //    so old stale Firestore documents can NEVER merge back onto the clean restored Google Drive backup.
+            debouncedBackupJob?.cancel()
+            debouncedBackupJob = null
+            stopRealtimeTwoDeviceSyncListeners()
+
             val res = repository.importFullBackupJson(json)
             if (res.isSuccess) {
-                scheduleAutoFirestoreBackup()
-                onDone(true, "Data cadangan berhasil dipulihkan!")
+                appContext?.let { ctx ->
+                    SyncDeletionPrefs.clearAllTombstonesForUid(ctx, currentUserId)
+                    SyncDeletionPrefs.setPendingCloudOverwrite(ctx, currentUserId, true)
+                    SyncDeletionPrefs.setRealtimePullApproved(ctx, currentUserId, false)
+                }
+                _needsSyncBaselineChoice.value = true
+                markPendingCloudSync()
+
+                if (_autoBackupEnabled.value && _isOnline.value && canWriteToCloud()) {
+                    pushLocalAsAuthoritativeCloudSnapshot { ok, syncMsg ->
+                        if (ok) {
+                            onDone(true, "Data cadangan dipulihkan & data lama di Firestore sudah diganti!")
+                        } else {
+                            onDone(true, "Data cadangan dipulihkan. Sinkronisasi cloud dijeda: $syncMsg")
+                        }
+                    }
+                } else {
+                    onDone(
+                        true,
+                        "Data cadangan berhasil dipulihkan! Sinkronisasi otomatis Firestore dijeda agar data lama tidak muncul lagi."
+                    )
+                }
             } else {
                 onDone(false, res.exceptionOrNull()?.message ?: "Gagal memulihkan cadangan!")
             }

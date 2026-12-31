@@ -566,7 +566,7 @@ class FinancialSyncRepository(
     }
 
     /**
-     * Deletes any stale documents in Firestore `users/{uid}/{vendors,transactions,expenses,settlements}`
+     * Deletes any stale documents in Firestore `users/{uid}/{vendors,transactions,expenses,settlements,daily_closings}`
      * that do not exist in this device's authoritative local Room snapshot.
      * Returns total number of stale cloud documents deleted.
      */
@@ -575,7 +575,8 @@ class FinancialSyncRepository(
         keepVendorCodes: Set<String>,
         keepTransactionDocIds: Set<String>,
         keepExpenseDocIds: Set<String>,
-        keepSettlementDocIds: Set<String>
+        keepSettlementDocIds: Set<String>,
+        keepDailyClosingDates: Set<String>? = null
     ): Result<Int> {
         val uid = try {
             requireMatchingUserId(expectedUid)
@@ -614,11 +615,54 @@ class FinancialSyncRepository(
                 }
             }
 
+            if (keepDailyClosingDates != null) {
+                val closingSnap = dailyClosingsCollection(uid).get().await()
+                for (doc in closingSnap.documents) {
+                    if (doc.id !in keepDailyClosingDates) {
+                        runCatching { doc.reference.delete().await(); deleted++ }
+                    }
+                }
+            }
+
             Result.success(deleted)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("FinancialSyncRepo", "deleteStaleCloudDocsNotIn failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Permanently deletes all auto-saved documents in Firestore `users/{uid}/{vendors,transactions,expenses,settlements,daily_closings}`.
+     * Leaves the user profile doc (`users/{uid}`), local phone Room data, and Google Drive backups untouched.
+     */
+    suspend fun deleteAllCloudAutoBackupData(expectedUid: String): Result<Int> {
+        val uid = try {
+            requireMatchingUserId(expectedUid)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        return try {
+            var deleted = 0
+            val collections = listOf(
+                vendorsCatalogCollection(uid),
+                transactionsCollection(uid),
+                expensesCollection(uid),
+                settlementsCollection(uid),
+                dailyClosingsCollection(uid)
+            )
+            for (col in collections) {
+                val snap = col.get().await()
+                for (doc in snap.documents) {
+                    runCatching { doc.reference.delete().await(); deleted++ }
+                }
+            }
+            Result.success(deleted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("FinancialSyncRepo", "deleteAllCloudAutoBackupData failed", e)
             Result.failure(e)
         }
     }

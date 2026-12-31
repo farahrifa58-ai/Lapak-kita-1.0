@@ -313,6 +313,29 @@ class LicenseStorage(context: Context) {
         return value.takeIf { it > 0L }
     }
 
+    fun clearLastCloudSyncAt(uid: String) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return
+        userSessionPrefs(cleanUid).edit()
+            .remove(uidKey(cleanUid, "last_cloud_sync_at"))
+            .apply()
+    }
+
+    fun setAutoBackupEnabled(uid: String, enabled: Boolean) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return
+        userSessionPrefs(cleanUid).edit()
+            .putBoolean(uidKey(cleanUid, "auto_backup_enabled"), enabled)
+            .apply()
+    }
+
+    fun isAutoBackupEnabled(uid: String): Boolean {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return true
+        return userSessionPrefs(cleanUid)
+            .getBoolean(uidKey(cleanUid, "auto_backup_enabled"), true)
+    }
+
     fun saveOwnerPin(uid: String, pin: String) {
         val cleanUid = uid.trim()
         val cleanPin = pin.filter { it.isDigit() }

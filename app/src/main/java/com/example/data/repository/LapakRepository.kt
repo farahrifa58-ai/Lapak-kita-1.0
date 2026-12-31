@@ -21,6 +21,19 @@ data class CartItem(
     val totalAdminProfit: Double get() = quantity * (product.sellingPrice - product.sellerShare)
 }
 
+enum class BundleDiscountMode {
+    SELLER_100,   // Bebas biaya lapak: 100% pendapatan bundling milik penyetor
+    ADMIN_PROFIT, // Kept for backward compatibility with saved presets (treated as SELLER_100)
+    PROPORTIONAL  // Kept for backward compatibility with saved presets (treated as SELLER_100)
+}
+
+data class CartBundleConfig(
+    val name: String = "Paket Bundling",
+    val bundledProductIds: Set<Long>,
+    val bundlePrice: Double,
+    val discountMode: BundleDiscountMode = BundleDiscountMode.SELLER_100
+)
+
 data class ProductDetailItem(
     val product: Product,
     val seller: Seller,
@@ -1404,11 +1417,12 @@ data class FinancialData(
         }
     }
 
-    // Checkout Transaction
+    // Checkout Transaction (with optional Cashier Bundling custom price)
     suspend fun checkout(
         cartItems: List<CartItem>,
         cashReceived: Double,
-        paymentMethod: String
+        paymentMethod: String,
+        bundleConfig: CartBundleConfig? = null
     ): Result<LapakTransaction> = withContext(Dispatchers.IO) {
         if (cartItems.isEmpty()) {
             return@withContext Result.failure(Exception("Keranjang belanja kosong"))
@@ -1425,10 +1439,69 @@ data class FinancialData(
             }
         }
 
-        val totalAmount = cartItems.sumOf { it.subtotal }
+        // Compute optional bundle discount allocations accurately so sum(item.subtotal) == totalAmount
+        val bundledItems = if (bundleConfig != null) {
+            cartItems.filter { it.product.id in bundleConfig.bundledProductIds }
+        } else emptyList()
+        val normalBundledTotal = bundledItems.sumOf { it.subtotal }
+        val isBundleEffective = bundleConfig != null &&
+            bundledItems.isNotEmpty() &&
+            bundleConfig.bundlePrice >= 0.0 &&
+            bundleConfig.bundlePrice <= normalBundledTotal
+
+        data class ItemMoney(
+            val unitPrice: Double,
+            val subtotal: Double,
+            val sellerSharePerUnit: Double,
+            val totalSellerShare: Double,
+            val adminProfitPerUnit: Double,
+            val totalAdminProfit: Double
+        )
+
+        val moneyByKey = mutableMapOf<String, ItemMoney>()
+        if (isBundleEffective && bundleConfig != null) {
+            val targetBundleTotal = bundleConfig.bundlePrice.coerceIn(0.0, normalBundledTotal)
+            var allocatedSubtotal = 0.0
+            bundledItems.forEachIndexed { idx, item ->
+                val newSubtotal = if (idx == bundledItems.lastIndex) {
+                    (targetBundleTotal - allocatedSubtotal).coerceAtLeast(0.0)
+                } else if (normalBundledTotal > 0.0) {
+                    kotlin.math.round(targetBundleTotal * (item.subtotal / normalBundledTotal)).coerceAtLeast(0.0)
+                } else {
+                    0.0
+                }
+                allocatedSubtotal += newSubtotal
+                // Bundling / promo rule: NO lapak admin fee — 100% revenue belongs to the seller(s)!
+                val newSellerShareTotal = newSubtotal
+                val newAdminProfitTotal = 0.0
+                val qty = item.quantity.coerceAtLeast(1)
+                moneyByKey["${item.product.id}_${item.seller.id}"] = ItemMoney(
+                    unitPrice = newSubtotal / qty,
+                    subtotal = newSubtotal,
+                    sellerSharePerUnit = newSellerShareTotal / qty,
+                    totalSellerShare = newSellerShareTotal,
+                    adminProfitPerUnit = 0.0,
+                    totalAdminProfit = newAdminProfitTotal
+                )
+            }
+        }
+
+        val resolvedMoneyList = cartItems.map { item ->
+            val key = "${item.product.id}_${item.seller.id}"
+            moneyByKey[key] ?: ItemMoney(
+                unitPrice = item.product.sellingPrice,
+                subtotal = item.subtotal,
+                sellerSharePerUnit = item.product.sellerShare,
+                totalSellerShare = item.totalSellerShare,
+                adminProfitPerUnit = (item.product.sellingPrice - item.product.sellerShare).coerceAtLeast(0.0),
+                totalAdminProfit = item.totalAdminProfit.coerceAtLeast(0.0)
+            )
+        }
+
+        val totalAmount = resolvedMoneyList.sumOf { it.subtotal }.coerceAtLeast(0.0)
         val totalItemsCount = cartItems.sumOf { it.quantity }
-        val totalSellerShare = cartItems.sumOf { it.totalSellerShare }
-        val totalAdminProfit = cartItems.sumOf { it.totalAdminProfit }
+        val totalSellerShare = resolvedMoneyList.sumOf { it.totalSellerShare }.coerceAtLeast(0.0)
+        val totalAdminProfit = resolvedMoneyList.sumOf { it.totalAdminProfit }.coerceAtLeast(0.0)
         val changeGiven = (cashReceived - totalAmount).coerceAtLeast(0.0)
 
         val sdf = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault())
@@ -1452,7 +1525,8 @@ data class FinancialData(
         val trxItems = mutableListOf<TransactionItem>()
 
         // Deduct stock from the seller's specific stock lots FIFO
-        for (item in cartItems) {
+        cartItems.forEachIndexed { idx, item ->
+            val itemMoney = resolvedMoneyList[idx]
             var neededQty = item.quantity
             val activeLots = dao.getActiveStockLotsForProduct(item.product.id)
 
@@ -1472,7 +1546,11 @@ data class FinancialData(
                         type = StockMovementType.PENJUALAN,
                         quantityChange = -deduct,
                         finalStock = finalProductStock,
-                        reasonOrNote = "Penjualan No: $trxNumber"
+                        reasonOrNote = if (isBundleEffective && item.product.id in bundleConfig!!.bundledProductIds) {
+                            "Penjualan (${bundleConfig.name}) No: $trxNumber"
+                        } else {
+                            "Penjualan No: $trxNumber"
+                        }
                     )
                 )
             }
@@ -1486,13 +1564,13 @@ data class FinancialData(
                     productName = item.product.name,
                     sellerName = item.seller.name,
                     unit = item.product.unit,
-                    unitPrice = item.product.sellingPrice,
-                    sellerSharePerUnit = item.product.sellerShare,
-                    adminProfitPerUnit = item.product.sellingPrice - item.product.sellerShare,
+                    unitPrice = itemMoney.unitPrice,
+                    sellerSharePerUnit = itemMoney.sellerSharePerUnit,
+                    adminProfitPerUnit = itemMoney.adminProfitPerUnit,
                     quantity = item.quantity,
-                    subtotal = item.subtotal,
-                    totalSellerShare = item.totalSellerShare,
-                    totalAdminProfit = item.totalAdminProfit
+                    subtotal = itemMoney.subtotal,
+                    totalSellerShare = itemMoney.totalSellerShare,
+                    totalAdminProfit = itemMoney.totalAdminProfit
                 )
             )
         }

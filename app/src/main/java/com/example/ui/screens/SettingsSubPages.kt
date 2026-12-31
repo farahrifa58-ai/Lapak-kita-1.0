@@ -1587,25 +1587,30 @@ internal fun AccountCloudSyncSubPage(
     isSyncingCloud: Boolean,
     isOnline: Boolean = true,
     pendingSync: Boolean = false,
+    autoBackupEnabled: Boolean = true,
     lastCloudSyncAt: Long?,
     syncTimeFormatter: SimpleDateFormat,
+    onToggleAutoBackup: ((Boolean) -> Unit)? = null,
     onSyncNowClick: (() -> Unit)? = null,
     onRestoreFromFirestoreClick: (() -> Unit)? = null,
     onOpenSellerCleanupClick: (() -> Unit)? = null,
     onPushLocalAuthoritativeClick: (() -> Unit)? = null,
     onMarkAllUnpaidPaidClick: (() -> Unit)? = null,
+    onClearAllFirestoreDataClick: (() -> Unit)? = null,
     onSignOutClick: () -> Unit
 ) {
     val lapakColors = LocalLapakColors.current
     val shortHourFormatter = SimpleDateFormat("HH:mm", java.util.Locale("id", "ID"))
     val syncHeadlineText = when {
         isSyncingCloud -> "Menyinkronkan data ke cloud..."
+        !autoBackupEnabled -> if (pendingSync) "Nonaktif • Ada perubahan belum dibackup" else "Auto Backup Nonaktif (Mode Offline)"
         !isOnline -> "Offline — data tersimpan aman di HP"
         pendingSync -> "Mengirim perubahan ke HP lain..."
         lastCloudSyncAt != null -> "Tersinkron: ${shortHourFormatter.format(Date(lastCloudSyncAt))}"
         else -> "Sinkronisasi Real-Time Aktif"
     }
     val syncDetailText = when {
+        !autoBackupEnabled -> "Perubahan tersimpan aman di HP • Gunakan tombol manual untuk backup ke Firestore"
         !isOnline -> "Aplikasi tetap berjalan lokal • Sinkron otomatis lanjut saat online"
         pendingSync -> "Perubahan sedang dikirim real-time ke semua HP di akun ini"
         lastCloudSyncAt != null -> "Sinkronisasi real-time 2 HP aktif • ${syncTimeFormatter.format(Date(lastCloudSyncAt))}"
@@ -1715,9 +1720,13 @@ internal fun AccountCloudSyncSubPage(
 
         // Card 2: Status Backup Otomatis Firestore
         SettingsSubPageCard {
+            val statusBg = if (autoBackupEnabled) lapakColors.omzetCardBg else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+            val statusBorder = if (autoBackupEnabled) lapakColors.omzetCardBorder else lapakColors.cardBorder
+            val statusAccent = if (autoBackupEnabled) lapakColors.omzetCardAccent else MaterialTheme.colorScheme.onSurfaceVariant
+
             Surface(
-                color = lapakColors.omzetCardBg,
-                border = BorderStroke(1.dp, lapakColors.omzetCardBorder),
+                color = statusBg,
+                border = BorderStroke(1.dp, statusBorder),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1730,30 +1739,75 @@ internal fun AccountCloudSyncSubPage(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.CloudUpload,
-                        contentDescription = "Backup Otomatis Firestore",
-                        tint = lapakColors.omzetCardAccent,
+                        imageVector = if (autoBackupEnabled) Icons.Default.CloudUpload else Icons.Default.CloudOff,
+                        contentDescription = if (autoBackupEnabled) "Backup Otomatis Firestore Aktif" else "Backup Otomatis Firestore Nonaktif",
+                        tint = statusAccent,
                         modifier = Modifier.size(22.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Backup Otomatis Firestore",
+                            text = if (autoBackupEnabled) "Backup Otomatis Firestore" else "Backup Otomatis (Nonaktif)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.ExtraBold,
-                            color = lapakColors.omzetCardAccent
+                            color = statusAccent
                         )
                         Text(
                             text = syncHeadlineText,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = if (!isOnline || pendingSync) lapakColors.warningText else MaterialTheme.colorScheme.onSurface,
+                            color = if (!autoBackupEnabled || !isOnline || pendingSync) lapakColors.warningText else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.testTag("cloud_sync_time_status")
                         )
                         Text(
                             text = syncDetailText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            if (onToggleAutoBackup != null) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, lapakColors.cardBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleAutoBackup(!autoBackupEnabled) }
+                        .testTag("row_auto_backup_toggle")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Auto Backup",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (autoBackupEnabled) {
+                                    "Aktif — otomatis upload saat ada input/edit baru"
+                                } else {
+                                    "Mati — hemat koneksi & tetap offline sampai backup manual"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoBackupEnabled,
+                            onCheckedChange = onToggleAutoBackup,
+                            modifier = Modifier.testTag("switch_auto_backup_firestore")
                         )
                     }
                 }
@@ -1920,6 +1974,30 @@ internal fun AccountCloudSyncSubPage(
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = "Tandai Semua Setoran Saat Ini LUNAS",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (onClearAllFirestoreDataClick != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onClearAllFirestoreDataClick,
+                        enabled = !isSyncingCloud,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_clear_all_firestore_data")
+                    ) {
+                        Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Hapus Semua File Backup di Firestore",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )

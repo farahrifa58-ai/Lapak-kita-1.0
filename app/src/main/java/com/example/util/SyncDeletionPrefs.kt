@@ -21,6 +21,7 @@ object SyncDeletionPrefs {
     private const val KEY_PENDING_DELETE_VENDORS_PREFIX = "pending_del_vendors_"
     private const val KEY_PENDING_DELETE_TRX_PREFIX = "pending_del_trx_"
     private const val KEY_REALTIME_APPROVED_PREFIX = "realtime_pull_approved_v2_"
+    private const val KEY_PENDING_CLOUD_OVERWRITE_PREFIX = "pending_cloud_overwrite_v1_"
 
     private val lock = Any()
 
@@ -35,6 +36,13 @@ object SyncDeletionPrefs {
 
     fun setRealtimePullApproved(context: Context, uid: String, approved: Boolean) {
         prefs(context).edit().putBoolean(KEY_REALTIME_APPROVED_PREFIX + uidKey(uid), approved).apply()
+    }
+
+    fun isPendingCloudOverwrite(context: Context, uid: String): Boolean =
+        prefs(context).getBoolean(KEY_PENDING_CLOUD_OVERWRITE_PREFIX + uidKey(uid), false)
+
+    fun setPendingCloudOverwrite(context: Context, uid: String, pending: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PENDING_CLOUD_OVERWRITE_PREFIX + uidKey(uid), pending).apply()
     }
 
     fun markSellerDeleted(context: Context, uid: String, vendorCode: String, sellerName: String) {

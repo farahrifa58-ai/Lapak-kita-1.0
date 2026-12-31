@@ -48,13 +48,23 @@ fun ProductsScreen(
     val products by viewModel.productsWithDetails.collectAsState()
     val sellers by viewModel.rawSellers.collectAsState()
     val cart by viewModel.cart.collectAsState()
+    val activeCartBundle by viewModel.activeCartBundle.collectAsState()
+    val onlyInStock by viewModel.productsOnlyInStock.collectAsState()
     val cartWarning by viewModel.cartWarningMessage.collectAsState()
     val isOwner by viewModel.isOwner.collectAsState()
 
     val cartTotalItems = remember(cart) { cart.sumOf { it.quantity } }
-    val cartTotalAmount = remember(cart) { cart.sumOf { it.subtotal } }
+    val cartTotalAmount = remember(cart, activeCartBundle) {
+        viewModel.calculateEffectiveCartTotal(cart, activeCartBundle)
+    }
     val cartQtyByProductId = remember(cart) {
         cart.groupBy { it.product.id }.mapValues { (_, items) -> items.sumOf { it.quantity } }
+    }
+    val liveTotalStock = remember(products, cartQtyByProductId) {
+        products.sumOf { (it.currentStock - (cartQtyByProductId[it.product.id] ?: 0)).coerceAtLeast(0) }
+    }
+    val liveReadyMenusCount = remember(products, cartQtyByProductId) {
+        products.count { (it.currentStock - (cartQtyByProductId[it.product.id] ?: 0)) > 0 }
     }
 
     LaunchedEffect(cartWarning) {
@@ -67,7 +77,7 @@ fun ProductsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Semua") }
     var selectedSellerId by remember { mutableStateOf<Long?>(null) }
-    var onlyInStock by remember { mutableStateOf(false) }
+    var showKitchenPickerSheet by remember { mutableStateOf(false) }
 
     // Dialog states
     var showPromoPosterDialog by remember { mutableStateOf(false) }
@@ -119,7 +129,7 @@ fun ProductsScreen(
         topBar = {
             LapakTopHeader(
                 title = AppStrings.get("prod_title", lang),
-                subtitle = "${products.count { it.currentStock > 0 }} menu siap jual • ${products.sumOf { it.currentStock }} stok",
+                subtitle = "$liveReadyMenusCount menu siap jual • $liveTotalStock stok",
                 paletteKey = shopProfile.headerBgColorKey,
                 roleBadgeIsOwner = isOwner,
                 onRoleBadgeClick = { viewModel.openRoleSwitchDialog() }
@@ -314,7 +324,7 @@ fun ProductsScreen(
                             Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Stok Ready (${products.sumOf { it.currentStock }})",
+                                text = "Stok Ready ($liveTotalStock)",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -386,11 +396,14 @@ fun ProductsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable { onlyInStock = !onlyInStock }
+                            modifier = Modifier
+                                .clickable { viewModel.setProductsOnlyInStock(!onlyInStock) }
+                                .testTag("filter_only_ready_stock_row")
                         ) {
                             Checkbox(
                                 checked = onlyInStock,
-                                onCheckedChange = { onlyInStock = it }
+                                onCheckedChange = { viewModel.setProductsOnlyInStock(it) },
+                                modifier = Modifier.testTag("filter_only_ready_stock_checkbox")
                             )
                             Text(
                                 text = "Hanya ready stok",
@@ -399,41 +412,19 @@ fun ProductsScreen(
                             )
                         }
 
-                        var expSeller by remember { mutableStateOf(false) }
                         val currentSellerLabel = sellers.firstOrNull { it.id == selectedSellerId }?.name ?: "Semua Dapur"
-
-                        Box {
-                            TextButton(onClick = { expSeller = true }) {
-                                Text(
-                                    text = currentSellerLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                            }
-
-                            DropdownMenu(
-                                expanded = expSeller,
-                                onDismissRequest = { expSeller = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Semua Dapur") },
-                                    onClick = {
-                                        selectedSellerId = null
-                                        expSeller = false
-                                    }
-                                )
-                                sellers.forEach { s ->
-                                    DropdownMenuItem(
-                                        text = { Text(s.name) },
-                                        onClick = {
-                                            selectedSellerId = s.id
-                                            expSeller = false
-                                        }
-                                    )
-                                }
-                            }
+                        TextButton(
+                            onClick = { showKitchenPickerSheet = true },
+                            modifier = Modifier.testTag("btn_open_kitchen_filter")
+                        ) {
+                            Text(
+                                text = currentSellerLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp)
+                            )
+                            Icon(Icons.Default.ArrowDropDown, contentDescription = "Pilih Dapur")
                         }
                     }
                 }
@@ -715,6 +706,184 @@ fun ProductsScreen(
             onDismiss = { deleteTargetProduct = null }
         )
     }
+    // Searchable & scrollable Kitchen Picker ModalBottomSheet (prevents bottom sellers being cut off)
+    if (showKitchenPickerSheet) {
+        var kitchenSearch by remember { mutableStateOf("") }
+        val sellerStats = remember(products, sellers, cartQtyByProductId) {
+            val grouped = products.groupBy { it.seller.id }
+            sellers
+                .sortedBy { it.name.lowercase() }
+                .map { s ->
+                    val list = grouped[s.id].orEmpty()
+                    val readyMenus = list.count { (it.currentStock - (cartQtyByProductId[it.product.id] ?: 0)) > 0 }
+                    val readyStock = list.sumOf { (it.currentStock - (cartQtyByProductId[it.product.id] ?: 0)).coerceAtLeast(0) }
+                    Triple(s, readyMenus, readyStock)
+                }
+        }
+        val filteredKitchens = remember(sellerStats, kitchenSearch) {
+            if (kitchenSearch.isBlank()) sellerStats
+            else sellerStats.filter { it.first.name.contains(kitchenSearch, ignoreCase = true) }
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { showKitchenPickerSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Pilih Dapur / Penyetor (${sellers.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    IconButton(onClick = { showKitchenPickerSheet = false }) {
+                        Icon(Icons.Default.Close, contentDescription = "Tutup")
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+
+                OutlinedTextField(
+                    value = kitchenSearch,
+                    onValueChange = { kitchenSearch = it },
+                    placeholder = { Text("Cari nama dapur...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (kitchenSearch.isNotEmpty()) {
+                            IconButton(onClick = { kitchenSearch = "" }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Hapus")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("kitchen_filter_search_input")
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    item {
+                        val isAllSelected = selectedSellerId == null
+                        Surface(
+                            onClick = {
+                                selectedSellerId = null
+                                showKitchenPickerSheet = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isAllSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("kitchen_option_all")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 50.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "Semua Dapur",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isAllSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "$liveReadyMenusCount menu siap jual • $liveTotalStock stok",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (isAllSelected) {
+                                    Icon(
+                                        Icons.Default.CheckCircle,
+                                        contentDescription = "Terpilih",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    items(filteredKitchens, key = { it.first.id }) { (seller, readyMenus, readyStock) ->
+                        val isSelected = selectedSellerId == seller.id
+                        Surface(
+                            onClick = {
+                                selectedSellerId = seller.id
+                                showKitchenPickerSheet = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("kitchen_option_${seller.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 50.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = seller.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (readyStock > 0) "$readyMenus menu ready • $readyStock stok" else "Stok habis",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (readyStock > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        Icons.Default.CheckCircle,
+                                        contentDescription = "Terpilih",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -730,10 +899,13 @@ private fun CompactEtalaseProductCard(
     val lapakColors = LocalLapakColors.current
     var showMenu by remember { mutableStateOf(false) }
 
+    // Reflect live remaining stock after deducting items currently placed in the Cashier cart
+    val remainingAfterCart = (item.currentStock - qtyInCart).coerceAtLeast(0)
+
     val (stockBg, stockText, stockLabel) = when {
-        item.currentStock <= 0 -> Triple(lapakColors.stockEmptyBg, lapakColors.stockEmptyText, "Habis")
-        item.currentStock <= 3 -> Triple(lapakColors.stockLowBg, lapakColors.stockLowText, "Sisa ${item.currentStock} ${item.product.unit}")
-        else -> Triple(lapakColors.stockSafeBg, lapakColors.stockSafeText, "${item.currentStock} ${item.product.unit}")
+        remainingAfterCart <= 0 -> Triple(lapakColors.stockEmptyBg, lapakColors.stockEmptyText, "Habis")
+        remainingAfterCart <= 3 -> Triple(lapakColors.stockLowBg, lapakColors.stockLowText, "Sisa $remainingAfterCart ${item.product.unit}")
+        else -> Triple(lapakColors.stockSafeBg, lapakColors.stockSafeText, "$remainingAfterCart ${item.product.unit}")
     }
 
     Card(
@@ -788,33 +960,82 @@ private fun CompactEtalaseProductCard(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .background(stockBg, RoundedCornerShape(8.dp))
-                            .clickable(onClick = onEditStock)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .testTag("stock_badge_edit_${item.product.id}")
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = stockLabel,
-                                color = stockText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "Edit Stok",
-                                tint = stockText,
-                                modifier = Modifier.size(11.dp)
-                            )
+                        Box(
+                            modifier = Modifier
+                                .background(stockBg, RoundedCornerShape(8.dp))
+                                .clickable(onClick = onEditStock)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("stock_badge_edit_${item.product.id}")
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = stockLabel,
+                                    color = stockText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Edit Stok",
+                                    tint = stockText,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (qtyInCart > 0) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.testTag("in_cart_badge_${item.product.id}")
+                                ) {
+                                    Text(
+                                        text = "Di kasir $qtyInCart",
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                color = if (item.todaySoldCount > 0) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.testTag("sold_badge_${item.product.id}")
+                            ) {
+                                Text(
+                                    text = "Terjual ${item.todaySoldCount}",
+                                    color = if (item.todaySoldCount > 0) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                     }
 
-                    Box {
+                    Box(modifier = Modifier.padding(start = 2.dp)) {
                         IconButton(
                             onClick = { showMenu = true },
                             modifier = Modifier.size(30.dp)
@@ -858,7 +1079,7 @@ private fun CompactEtalaseProductCard(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Row 2: Selling Price prominently on left, compact "+ Ke Kasir" CTA on right (NO modal/laba admin clutter!)
             Row(
@@ -883,7 +1104,7 @@ private fun CompactEtalaseProductCard(
 
                 Button(
                     onClick = onAddToCart,
-                    enabled = item.currentStock > 0,
+                    enabled = remainingAfterCart > 0,
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     colors = ButtonDefaults.buttonColors(
